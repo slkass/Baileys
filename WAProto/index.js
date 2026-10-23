@@ -20572,6 +20572,7 @@ export const proto = $root.proto = (() => {
         ContextInfo.prototype.nonJidMentions = null;
         ContextInfo.prototype.quotedType = null;
         ContextInfo.prototype.botMessageSharingInfo = null;
+        ContextInfo.prototype.isSpoiler = null;
 
         let $oneOfFields;
 
@@ -20887,6 +20888,12 @@ export const proto = $root.proto = (() => {
             set: $util.oneOfSetter($oneOfFields)
         });
 
+        // Virtual OneOf for proto3 optional field
+        Object.defineProperty(ContextInfo.prototype, "_isSpoiler", {
+            get: $util.oneOfGetter($oneOfFields = ["isSpoiler"]),
+            set: $util.oneOfSetter($oneOfFields)
+        });
+
         ContextInfo.create = function create(properties) {
             return new ContextInfo(properties);
         };
@@ -21010,6 +21017,8 @@ export const proto = $root.proto = (() => {
                 w.uint32(568).int32(m.quotedType);
             if (m.botMessageSharingInfo != null && Object.hasOwnProperty.call(m, "botMessageSharingInfo"))
                 $root.proto.BotMessageSharingInfo.encode(m.botMessageSharingInfo, w.uint32(578).fork()).ldelim();
+            if (m.isSpoiler != null && Object.hasOwnProperty.call(m, "isSpoiler"))
+                w.uint32(584).bool(m.isSpoiler);
             return w;
         };
 
@@ -21246,6 +21255,10 @@ export const proto = $root.proto = (() => {
                     }
                 case 72: {
                         m.botMessageSharingInfo = $root.proto.BotMessageSharingInfo.decode(r, r.uint32());
+                        break;
+                    }
+                case 73: {
+                        m.isSpoiler = r.bool();
                         break;
                     }
                 default:
@@ -21631,6 +21644,9 @@ export const proto = $root.proto = (() => {
                     throw TypeError(".proto.ContextInfo.botMessageSharingInfo: object expected");
                 m.botMessageSharingInfo = $root.proto.BotMessageSharingInfo.fromObject(d.botMessageSharingInfo);
             }
+            if (d.isSpoiler != null) {
+                m.isSpoiler = Boolean(d.isSpoiler);
+            }
             return m;
         };
 
@@ -21923,6 +21939,11 @@ export const proto = $root.proto = (() => {
                 d.botMessageSharingInfo = $root.proto.BotMessageSharingInfo.toObject(m.botMessageSharingInfo, o);
                 if (o.oneofs)
                     d._botMessageSharingInfo = "botMessageSharingInfo";
+            }
+            if (m.isSpoiler != null && m.hasOwnProperty("isSpoiler")) {
+                d.isSpoiler = m.isSpoiler;
+                if (o.oneofs)
+                    d._isSpoiler = "isSpoiler";
             }
             return d;
         };
@@ -35674,6 +35695,7 @@ export const proto = $root.proto = (() => {
         Message.prototype.pollCreationMessageV5 = null;
         Message.prototype.newsletterFollowerInviteMessageV2 = null;
         Message.prototype.pollResultSnapshotMessageV3 = null;
+        Message.prototype.spoilerMessage = null;
         Message.prototype.rootSecretDistributeMessage = null;
 
         let $oneOfFields;
@@ -36249,6 +36271,12 @@ export const proto = $root.proto = (() => {
         });
 
         // Virtual OneOf for proto3 optional field
+        Object.defineProperty(Message.prototype, "_spoilerMessage", {
+            get: $util.oneOfGetter($oneOfFields = ["spoilerMessage"]),
+            set: $util.oneOfSetter($oneOfFields)
+        });
+
+        // Virtual OneOf for proto3 optional field
         Object.defineProperty(Message.prototype, "_rootSecretDistributeMessage", {
             get: $util.oneOfGetter($oneOfFields = ["rootSecretDistributeMessage"]),
             set: $util.oneOfSetter($oneOfFields)
@@ -36451,6 +36479,8 @@ export const proto = $root.proto = (() => {
                 $root.proto.Message.NewsletterFollowerInviteMessage.encode(m.newsletterFollowerInviteMessageV2, w.uint32(906).fork()).ldelim();
             if (m.pollResultSnapshotMessageV3 != null && Object.hasOwnProperty.call(m, "pollResultSnapshotMessageV3"))
                 $root.proto.Message.PollResultSnapshotMessage.encode(m.pollResultSnapshotMessageV3, w.uint32(914).fork()).ldelim();
+            if (m.spoilerMessage != null && Object.hasOwnProperty.call(m, "spoilerMessage"))
+                $root.proto.Message.FutureProofMessage.encode(m.spoilerMessage, w.uint32(946).fork()).ldelim();
             if (m.rootSecretDistributeMessage != null && Object.hasOwnProperty.call(m, "rootSecretDistributeMessage"))
                 $root.proto.Message.RootSecretDistributeMessage.encode(m.rootSecretDistributeMessage, w.uint32(1018).fork()).ldelim();
             return w;
@@ -36843,6 +36873,10 @@ export const proto = $root.proto = (() => {
                     }
                 case 114: {
                         m.pollResultSnapshotMessageV3 = $root.proto.Message.PollResultSnapshotMessage.decode(r, r.uint32());
+                        break;
+                    }
+                case 118: {
+                        m.spoilerMessage = $root.proto.Message.FutureProofMessage.decode(r, r.uint32());
                         break;
                     }
                 case 127: {
@@ -37334,6 +37368,11 @@ export const proto = $root.proto = (() => {
                     throw TypeError(".proto.Message.pollResultSnapshotMessageV3: object expected");
                 m.pollResultSnapshotMessageV3 = $root.proto.Message.PollResultSnapshotMessage.fromObject(d.pollResultSnapshotMessageV3);
             }
+            if (d.spoilerMessage != null) {
+                if (typeof d.spoilerMessage !== "object")
+                    throw TypeError(".proto.Message.spoilerMessage: object expected");
+                m.spoilerMessage = $root.proto.Message.FutureProofMessage.fromObject(d.spoilerMessage);
+            }
             if (d.rootSecretDistributeMessage != null) {
                 if (typeof d.rootSecretDistributeMessage !== "object")
                     throw TypeError(".proto.Message.rootSecretDistributeMessage: object expected");
@@ -37820,6 +37859,11 @@ export const proto = $root.proto = (() => {
                 d.pollResultSnapshotMessageV3 = $root.proto.Message.PollResultSnapshotMessage.toObject(m.pollResultSnapshotMessageV3, o);
                 if (o.oneofs)
                     d._pollResultSnapshotMessageV3 = "pollResultSnapshotMessageV3";
+            }
+            if (m.spoilerMessage != null && m.hasOwnProperty("spoilerMessage")) {
+                d.spoilerMessage = $root.proto.Message.FutureProofMessage.toObject(m.spoilerMessage, o);
+                if (o.oneofs)
+                    d._spoilerMessage = "spoilerMessage";
             }
             if (m.rootSecretDistributeMessage != null && m.hasOwnProperty("rootSecretDistributeMessage")) {
                 d.rootSecretDistributeMessage = $root.proto.Message.RootSecretDistributeMessage.toObject(m.rootSecretDistributeMessage, o);

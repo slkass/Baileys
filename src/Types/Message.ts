@@ -126,6 +126,8 @@ type ViewOnce = {
 	ephemeral?: boolean
 	/** wrap the message in a lottieStickerMessage wrapper */
 	isLottie?: boolean
+	/** hide the content behind a spoiler (`spoilerMessage` + `contextInfo.isSpoiler`) */
+	spoiler?: boolean
 	/** mark the message as a group status update */
 	groupStatus?: boolean
 	/** wrap an interactiveMessage in a templateMessage */

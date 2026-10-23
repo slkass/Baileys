@@ -1210,6 +1210,10 @@ export const generateWAMessageContent = async (
 		}
 	}
 
+	if (hasOptionalProperty(message, 'spoiler') && !!message.spoiler && !m.protocolMessage) {
+		m = wrapSpoiler(m)
+	}
+
 	if (hasOptionalProperty(message, 'albumParentKey') && !!message.albumParentKey) {
 		m.messageContextInfo = {
 			...m.messageContextInfo,
@@ -1228,6 +1232,35 @@ export const generateWAMessageContent = async (
 	}
 
 	return WAProto.Message.create(m)
+}
+
+const SPOILER_OUTER_WRAPPERS = [
+	'ephemeralMessage',
+	'viewOnceMessage',
+	'viewOnceMessageV2',
+	'viewOnceMessageV2Extension'
+] as const
+
+/**
+ * Marks content as a spoiler the way WhatsApp does: `contextInfo.isSpoiler` on
+ * the content, wrapped in `spoilerMessage`. A disappearing or view once
+ * wrapper stays outermost.
+ */
+const wrapSpoiler = (content: proto.IMessage): proto.IMessage => {
+	for (const wrapper of SPOILER_OUTER_WRAPPERS) {
+		const inner = content[wrapper]?.message
+		if (inner) {
+			return { ...content, [wrapper]: { ...content[wrapper], message: wrapSpoiler(inner) } }
+		}
+	}
+
+	const type = getContentType(content)
+	const typed = type ? (content[type] as { contextInfo?: proto.IContextInfo | null } | null | undefined) : undefined
+	if (typed && typeof typed === 'object') {
+		typed.contextInfo = { ...typed.contextInfo, isSpoiler: true }
+	}
+
+	return { spoilerMessage: { message: content } }
 }
 
 /**
@@ -1389,7 +1422,8 @@ export const normalizeMessageContent = (content: WAMessageContent | null | undef
 			message?.associatedChildMessage ||
 			message?.groupStatusMessage ||
 			message?.groupStatusMessageV2 ||
-			message?.lottieStickerMessage
+			message?.lottieStickerMessage ||
+			message?.spoilerMessage
 		)
 	}
 }
