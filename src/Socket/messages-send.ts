@@ -982,7 +982,6 @@ export const makeMessagesSocket = (config: SocketConfig) => {
 				const isParticipantLid = isLidUser(participant!.jid)
 				const isMe =
 					!isJidMetaAI(participant!.jid) && areJidsSameUser(participant!.jid, isParticipantLid ? meLid : meId)
-				if (isJidMetaAI(destinationJid)) await assertSessions([participant!.jid])
 				let messageToSend = isJidMetaAI(destinationJid) && !isMe ? botMessage : message
 				if (isGroupOrStatus) {
 					let groupSenderIdentity: string | undefined

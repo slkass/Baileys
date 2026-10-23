@@ -1,60 +1,102 @@
 import { jest } from '@jest/globals'
-import { DEFAULT_CONNECTION_CONFIG } from '../../Defaults'
-import makeWASocket from '../../Socket'
-import { makeSession, mockWebSocket } from '../TestUtils/session'
+import { EventEmitter } from 'events'
+import P from 'pino'
+import type { BinaryNode } from '../../WABinary'
 
-mockWebSocket()
+const sentFrames: Uint8Array[] = []
 
-type WebSocketSend = (data: Uint8Array | Buffer, callback: (error?: Error | null) => void) => void
+// Stands in for the WebSocket so relayMessage can run offline; it records each frame sent.
+class RecordingSocketClient extends EventEmitter {
+	isOpen = true
+	isClosed = false
+	isClosing = false
+	isConnecting = false
+	connect() {}
+	close() {
+		this.isOpen = false
+		this.isClosed = true
+	}
+	send(data: Uint8Array, cb?: (err?: Error) => void) {
+		sentFrames.push(Uint8Array.from(data))
+		cb?.()
+		return true
+	}
+}
 
-describe('relayMessage retry resend', () => {
-	it('encrypts a device-specific 1:1 retry exactly once', async () => {
-		const { state, clear } = await makeSession()
-		state.creds.me = {
-			id: '1111111111:1@s.whatsapp.net',
-			lid: '1111111111:1@lid',
-			name: 'Test User'
+jest.unstable_mockModule('../../Socket/Client/websocket', () => ({ WebSocketClient: RecordingSocketClient }))
+
+const { default: makeWASocket } = await import('../../Socket')
+const { DEFAULT_CONNECTION_CONFIG } = await import('../../Defaults')
+const { initAuthCreds } = await import('../../Utils/auth-utils')
+const { decodeBinaryNode } = await import('../../WABinary')
+
+const meId = '5511999999999:4@s.whatsapp.net'
+const meLid = '123456789012345:4@lid'
+
+describe('relayMessage retry to a single device', () => {
+	// Before the Noise handshake a frame is the intro header (first frame only), a 3-byte length, then the node.
+	const decodeSentNode = async (frame: Uint8Array): Promise<BinaryNode> => {
+		for (let offset = 0; offset + 3 <= frame.length; offset++) {
+			const length = (frame[offset]! << 16) | (frame[offset + 1]! << 8) | frame[offset + 2]!
+			if (length === frame.length - offset - 3) {
+				return decodeBinaryNode(Buffer.from(frame.subarray(offset + 3)))
+			}
 		}
-		state.creds.account = {}
 
+		throw new Error('frame without a length prefix')
+	}
+
+	const relayRetry = async (destinationJid: string, participantJid: string) => {
+		const creds = initAuthCreds()
+		creds.me = { id: meId, lid: meLid, name: 'Test' }
+		let encryptCalls = 0
 		const sock = makeWASocket({
 			...DEFAULT_CONNECTION_CONFIG,
-			auth: state,
-			shouldSyncHistoryMessage: () => false
-		})
-
-		const wsSend = sock.ws.send as unknown as jest.MockedFunction<WebSocketSend>
-		wsSend.mockImplementation((_data, callback) => callback())
-
-		const validateSession = jest
-			.spyOn(sock.signalRepository, 'validateSession')
-			.mockResolvedValue({ exists: true })
-		const encryptMessage = jest.spyOn(sock.signalRepository, 'encryptMessage').mockResolvedValue({
-			type: 'msg',
-			ciphertext: Buffer.from('encrypted')
-		})
-
-		await sock.relayMessage(
-			'2222222222@lid',
-			{ conversation: 'hello' },
-			{
-				messageId: 'retry-message',
-				participant: {
-					jid: '2222222222:1@lid',
-					count: 1
+			logger: P({ level: 'silent' }),
+			auth: { creds, keys: { get: async () => ({}), set: async () => {} } },
+			makeSignalRepository: (auth, logger, pnFromLIDUSync) => ({
+				...DEFAULT_CONNECTION_CONFIG.makeSignalRepository(auth, logger, pnFromLIDUSync),
+				validateSession: async () => ({ exists: true }),
+				encryptMessage: async () => {
+					encryptCalls++
+					return { type: 'msg' as const, ciphertext: new Uint8Array([1, 2, 3]) }
 				}
-			}
-		)
-
-		expect(validateSession).toHaveBeenCalledWith('2222222222:1@lid')
-		expect(encryptMessage).toHaveBeenCalledTimes(1)
-		expect(encryptMessage).toHaveBeenCalledWith(
-			expect.objectContaining({
-				jid: '2222222222:1@lid'
 			})
-		)
+		})
 
-		await sock.end(new Error('Test completed'))
-		await clear()
+		try {
+			sentFrames.length = 0
+			await sock.relayMessage(
+				destinationJid,
+				{ conversation: 'hello' },
+				{ messageId: 'RETRY_1', participant: { jid: participantJid, count: 1 } }
+			)
+			const nodes = await Promise.all(sentFrames.map(decodeSentNode))
+			const stanza = nodes.find(node => node.tag === 'message' && node.attrs.id === 'RETRY_1')
+			expect(stanza).toBeDefined()
+			return { attrs: stanza!.attrs, encryptCalls }
+		} finally {
+			// let the socket's startup tasks settle first, or end() leaves the event buffer timer running
+			await new Promise(resolve => setTimeout(resolve, 50))
+			await sock.end(undefined)
+		}
+	}
+
+	it('names the chat as recipient when resending to our own LID device', async () => {
+		const { attrs } = await relayRetry('222222222222222@lid', '123456789012345:7@lid')
+		expect(attrs.to).toBe('123456789012345:7@lid')
+		expect(attrs.recipient).toBe('222222222222222@lid')
+	})
+
+	it('sends a retry for another user straight to their device without a recipient', async () => {
+		const { attrs } = await relayRetry('222222222222222@lid', '222222222222222:3@lid')
+		expect(attrs.to).toBe('222222222222222:3@lid')
+		expect(attrs.recipient).toBeUndefined()
+	})
+
+	it('encrypts a device-specific 1:1 retry exactly once', async () => {
+		const { attrs, encryptCalls } = await relayRetry('222222222222222@lid', '222222222222222:3@lid')
+		expect(attrs.to).toBe('222222222222222:3@lid')
+		expect(encryptCalls).toBe(1)
 	})
 })
