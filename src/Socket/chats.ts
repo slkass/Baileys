@@ -23,7 +23,8 @@ import type {
 	WAPrivacyMessagesValue,
 	WAPrivacyOnlineValue,
 	WAPrivacyValue,
-	WAReadReceiptsValue
+	WAReadReceiptsValue,
+	WhatsAppAiSyncDiagnostic
 } from '../Types'
 import { ALL_WA_PATCH_NAMES } from '../Types'
 import type { QuickReplyAction } from '../Types/Bussines.js'
@@ -45,9 +46,15 @@ import {
 	newLTHashState,
 	processSyncAction
 } from '../Utils'
+import type { ContactSnapshotProjection, ContactSnapshotResult } from '../Utils/contact-snapshot-projection.js'
 import { makeMutex } from '../Utils/make-mutex'
-import processMessage from '../Utils/process-message'
+import processMessage, { hasOpaqueAiMetadataControl } from '../Utils/process-message'
 import { buildTcTokenFromJid } from '../Utils/tc-token-utils'
+import {
+	applyAuthenticatedWasaRootMutations,
+	assertWasaAppStateConfiguration,
+	isWasaRootMutation
+} from '../Utils/whatsapp-ai-state.js'
 import {
 	type BinaryNode,
 	getBinaryNodeChild,
@@ -76,7 +83,18 @@ export const buildProfilePictureQueryContent = (
 	return [picture]
 }
 
+/** Options for an explicit app-state recovery or a single-contact snapshot read. */
+export type ResyncAppStateOptions = {
+	/** Ask the server for a fresh snapshot; cached versions, hashes and keys are kept. */
+	forceSnapshot?: boolean
+	/** critical_unblock_low only: PN JID whose saved name to read from the snapshot. */
+	contactSnapshotTarget?: string
+	contactSnapshotLid?: string
+	onContactSnapshot?: (result: ContactSnapshotResult) => void
+}
+
 export const makeChatsSocket = (config: SocketConfig) => {
+	assertWasaAppStateConfiguration(config)
 	const {
 		logger,
 		markOnlineOnConnect,
@@ -545,9 +563,70 @@ export const makeChatsSocket = (config: SocketConfig) => {
 		})
 	}
 
+	// Metadata-only diagnostics. Never forward protocol objects or callback errors.
+	const aiSyncDiagnosticErrorCodes = new Set<string>([
+		'AI_APP_STATE_SNAPSHOT_ABSENT',
+		'AI_APP_STATE_COLLECTION_MISSING',
+		'AI_APP_STATE_SNAPSHOT_ROLLBACK',
+		'AI_APP_STATE_INVALID_SNAPSHOT_MAC',
+		'AI_APP_STATE_INVALID_PATCH',
+		'AI_APP_STATE_INVALID_PATCH_SNAPSHOT_MAC',
+		'AI_APP_STATE_INVALID_RECORD_KEY',
+		'AI_APP_STATE_INVALID_VALUE_MAC',
+		'AI_APP_STATE_INVALID_RECORD_CIPHERTEXT',
+		'AI_APP_STATE_MISSING_KEY',
+		'AI_WASA_DURABLE_APPLY_FAILED',
+		'AI_APP_STATE_SYNC_FAILED'
+	])
+	const reportAiSyncDiagnostic = (input: {
+		collection: WAPatchName
+		snapshot: boolean
+		patchCount: number
+		rootMutationCount: number
+		version: number
+		errorCode: string | null
+	}) => {
+		if (!ALL_WA_PATCH_NAMES.includes(input.collection)) return
+		const count = (value: number) => (Number.isSafeInteger(value) && value >= 0 ? Math.min(value, 2147483647) : 0)
+		const diagnostic = Object.freeze({
+			collection: input.collection,
+			snapshot: input.snapshot === true,
+			patchCount: count(input.patchCount),
+			rootMutationCount: count(input.rootMutationCount),
+			version:
+				Number.isSafeInteger(input.version) && input.version >= 0 && input.version <= 4294967295
+					? String(input.version)
+					: null,
+			errorCode:
+				input.errorCode === null || input.errorCode === undefined
+					? null
+					: aiSyncDiagnosticErrorCodes.has(input.errorCode)
+						? input.errorCode
+						: 'AI_APP_STATE_SYNC_FAILED'
+		}) as WhatsAppAiSyncDiagnostic
+		try {
+			// Diagnostics cannot delay state commits or reject protocol handling.
+			const pending = config.whatsappAi?.onSyncDiagnostic?.(diagnostic)
+			if (pending && typeof pending.catch === 'function') pending.catch(() => {})
+		} catch {
+			/* Never log callback payload/error/cause. */
+		}
+	}
+
+	const applyPrivateRootMutations = (mutationMap: ChatMutationMap, collection: WAPatchName, version: number) =>
+		applyAuthenticatedWasaRootMutations({
+			mutationMap,
+			collection,
+			version,
+			ownLid: authState.creds.me?.lid,
+			macVerification: appStateMacVerification,
+			applyWasaRootMutation: config.whatsappAi?.applyWasaRootMutation
+		})
+
 	const newAppStateChunkHandler = (isInitialSync: boolean) => {
 		return {
 			onMutation(mutation: ChatMutation) {
+				if (isWasaRootMutation(mutation)) return
 				processSyncAction(
 					mutation,
 					ev,
@@ -560,7 +639,28 @@ export const makeChatsSocket = (config: SocketConfig) => {
 	}
 
 	const resyncAppState = ev.createBufferedFunction(
-		async (collections: readonly WAPatchName[], isInitialSync: boolean) => {
+		async (collections: readonly WAPatchName[], isInitialSync: boolean, syncOptions?: ResyncAppStateOptions) => {
+			// This request-local read is never a generic contacts.upsert replay. Both
+			// MAC gates, exact collection/target and a complete snapshot are required.
+			const contactSnapshotTarget =
+				syncOptions?.forceSnapshot === true &&
+				collections.length === 1 &&
+				collections[0] === 'critical_unblock_low' &&
+				appStateMacVerification.snapshot === true &&
+				appStateMacVerification.patch === true &&
+				typeof syncOptions.contactSnapshotTarget === 'string' &&
+				/^[1-9]\d{6,14}@s\.whatsapp\.net$/.test(syncOptions.contactSnapshotTarget) &&
+				(syncOptions.contactSnapshotLid === undefined ||
+					(typeof syncOptions.contactSnapshotLid === 'string' &&
+						/^[1-9]\d{4,19}@lid$/.test(syncOptions.contactSnapshotLid))) &&
+				typeof syncOptions.onContactSnapshot === 'function'
+					? syncOptions.contactSnapshotTarget
+					: undefined
+			const contactSnapshotLid = contactSnapshotTarget ? syncOptions!.contactSnapshotLid : undefined
+			const onContactSnapshot = contactSnapshotTarget ? syncOptions!.onContactSnapshot : undefined
+			let contactProjection: ContactSnapshotProjection | undefined
+			let contactProjectionFailed = false
+			let contactProjectionComplete = false
 			const appStateSyncKeyCache = new Map<string, proto.Message.IAppStateSyncKeyData | null>()
 
 			const getCachedAppStateSyncKey = async (
@@ -586,13 +686,17 @@ export const makeChatsSocket = (config: SocketConfig) => {
 				const attemptsMap: { [T in WAPatchName]?: number } = {}
 				// collections that failed and need a full snapshot on retry
 				// mirrors WA Web's ErrorFatal -> force snapshot behavior
-				const forceSnapshotCollections = new Set<WAPatchName>()
+				// Explicit recovery requests a fresh snapshot without deleting cached
+				// versions, hashes, session keys or history. Commit remains verify-first.
+				const forceSnapshotCollections = new Set<WAPatchName>(syncOptions?.forceSnapshot === true ? collections : [])
 				// keep executing till all collections are done
 				// sometimes a single patch request will not return all the patches (God knows why)
 				// so we fetch till they're all done (this is determined by the "has_more_patches" flag)
 				while (collectionsToHandle.size) {
 					const states = {} as { [T in WAPatchName]: LTHashState }
 					const nodes: BinaryNode[] = []
+					const snapshotsFromZero = new Set<WAPatchName>()
+					const cachedVersions: { [T in WAPatchName]?: number } = {}
 
 					for (const name of collectionsToHandle as Set<WAPatchName>) {
 						const result = await authState.keys.get('app-state-sync-version', [name])
@@ -608,10 +712,19 @@ export const makeChatsSocket = (config: SocketConfig) => {
 						}
 
 						states[name] = state
+						cachedVersions[name] = state.version
 
 						const shouldForceSnapshot = forceSnapshotCollections.has(name)
 						if (shouldForceSnapshot) {
 							forceSnapshotCollections.delete(name)
+						}
+
+						const snapshotFromZero = syncOptions?.forceSnapshot === true && shouldForceSnapshot
+						if (snapshotFromZero) {
+							// Fresh decode base only. Persisted version/hash and the
+							// anti-rollback/UI suppression watermark remain untouched.
+							states[name] = newLTHashState()
+							snapshotsFromZero.add(name)
 						}
 
 						logger.info(`resyncing ${name} from v${state.version}${shouldForceSnapshot ? ' (forcing snapshot)' : ''}`)
@@ -620,7 +733,9 @@ export const makeChatsSocket = (config: SocketConfig) => {
 							tag: 'collection',
 							attrs: {
 								name,
-								version: state.version.toString(),
+								// Snapshot requests omit version (reference wire shape),
+								// not version=0 and never deletion of persistent state.
+								...(snapshotFromZero ? {} : { version: state.version.toString() }),
 								// return snapshot if syncing from scratch or forcing after a failed attempt
 								return_snapshot: (shouldForceSnapshot || !state.version).toString()
 							}
@@ -645,55 +760,138 @@ export const makeChatsSocket = (config: SocketConfig) => {
 
 					// extract from binary node
 					const decoded = await extractSyncdPatches(result, config?.options)
+					for (const name of syncOptions?.forceSnapshot === true
+						? nodes.map(node => node.attrs.name as WAPatchName)
+						: []) {
+						if (!Object.prototype.hasOwnProperty.call(decoded, name)) {
+							if (contactSnapshotTarget) contactProjectionFailed = true
+							reportAiSyncDiagnostic({
+								collection: name,
+								snapshot: false,
+								patchCount: 0,
+								rootMutationCount: 0,
+								version: cachedVersions[name] ?? initialVersionMap[name] ?? 0,
+								errorCode: 'AI_APP_STATE_COLLECTION_MISSING'
+							})
+							collectionsToHandle.delete(name)
+						}
+					}
+
 					for (const key in decoded) {
 						const name = key as WAPatchName
+						if (syncOptions?.forceSnapshot === true && !Object.prototype.hasOwnProperty.call(states, name)) continue
 						const { patches, hasMorePatches, snapshot } = decoded[name]
+						const diagnostic = {
+							collection: name,
+							snapshot: Boolean(snapshot),
+							patchCount: patches.length,
+							rootMutationCount: 0,
+							version: cachedVersions[name] ?? initialVersionMap[name] ?? 0,
+							errorCode: null as string | null
+						}
+						// An empty collection is valid wire data, but is not evidence
+						// of a complete recovery snapshot. Nor may delta patches be
+						// applied against our temporary zero base without a snapshot.
+						if (snapshotsFromZero.has(name) && !snapshot) {
+							if (contactSnapshotTarget) contactProjectionFailed = true
+							diagnostic.errorCode = 'AI_APP_STATE_SNAPSHOT_ABSENT'
+							reportAiSyncDiagnostic(diagnostic)
+							collectionsToHandle.delete(name)
+							continue
+						}
+
 						try {
 							if (snapshot) {
-								const { state: newState, mutationMap } = await decodeSyncdSnapshot(
+								const {
+									state: newState,
+									mutationMap,
+									contactProjection: snapshotContactProjection
+								} = await decodeSyncdSnapshot(
 									name,
 									snapshot,
 									getCachedAppStateSyncKey,
 									initialVersionMap[name],
 									appStateMacVerification.snapshot,
-									logger
+									logger,
+									contactSnapshotTarget,
+									contactSnapshotLid
 								)
+								// A requested recovery snapshot must not roll authenticated
+								// cached state backwards or seed stale roots after an upgrade.
+								//eslint-disable-next-line max-depth
+								if (
+									syncOptions?.forceSnapshot === true &&
+									newState.version < Math.max(initialVersionMap[name] ?? 0, cachedVersions[name] ?? 0)
+								) {
+									throw new Boom('AI_APP_STATE_SNAPSHOT_ROLLBACK')
+								}
+
+								diagnostic.version = newState.version
+								diagnostic.rootMutationCount += Object.values(mutationMap).filter(isWasaRootMutation).length
+								const publicMutations = await applyPrivateRootMutations(mutationMap, name, newState.version)
+								await authState.keys.set({ 'app-state-sync-version': { [name]: newState } })
 								states[name] = newState
-								Object.assign(globalMutationMap, mutationMap)
+								//eslint-disable-next-line max-depth
+								if (contactSnapshotTarget) contactProjection = snapshotContactProjection
+								Object.assign(globalMutationMap, publicMutations)
 
 								logger.info(`restored state of ${name} from snapshot to v${newState.version} with mutations`)
-
-								await authState.keys.set({ 'app-state-sync-version': { [name]: newState } })
 							}
 
 							// only process if there are syncd patches
 							if (patches.length) {
-								const { state: newState, mutationMap } = await decodePatches(
-									name,
-									patches,
-									states[name],
-									getCachedAppStateSyncKey,
-									config.options,
-									initialVersionMap[name],
-									logger,
-									appStateMacVerification.patch
-								)
+								// Validate and durably apply each full patch before its version.
+								// Do not coalesce several root rotations under the final version.
+								//eslint-disable-next-line max-depth
+								for (const patch of patches) {
+									const {
+										state: newState,
+										mutationMap,
+										contactProjection: patchedContactProjection
+									} = await decodePatches(
+										name,
+										[patch],
+										states[name],
+										getCachedAppStateSyncKey,
+										config.options,
+										initialVersionMap[name],
+										logger,
+										appStateMacVerification.patch,
+										contactSnapshotTarget ? contactProjection : undefined
+									)
+									//eslint-disable-next-line max-depth
+									if (contactSnapshotTarget && newState.version <= states[name].version)
+										throw new Boom('AI_APP_STATE_SNAPSHOT_ROLLBACK')
+									diagnostic.version = newState.version
+									diagnostic.rootMutationCount += Object.values(mutationMap).filter(isWasaRootMutation).length
+									const publicMutations = await applyPrivateRootMutations(mutationMap, name, newState.version)
+									await authState.keys.set({ 'app-state-sync-version': { [name]: newState } })
+									states[name] = newState
+									//eslint-disable-next-line max-depth
+									if (contactSnapshotTarget) contactProjection = patchedContactProjection
 
-								await authState.keys.set({ 'app-state-sync-version': { [name]: newState } })
+									logger.info(`synced ${name} to v${newState.version}`)
+									initialVersionMap[name] = newState.version
 
-								logger.info(`synced ${name} to v${newState.version}`)
-								initialVersionMap[name] = newState.version
-
-								Object.assign(globalMutationMap, mutationMap)
+									Object.assign(globalMutationMap, publicMutations)
+								}
 							}
 
 							if (hasMorePatches) {
 								logger.info(`${name} has more patches...`)
 							} else {
 								// collection is done with sync
+								//eslint-disable-next-line max-depth
+								if (contactSnapshotTarget && name === 'critical_unblock_low') contactProjectionComplete = true
 								collectionsToHandle.delete(name)
 							}
 						} catch (error: any) {
+							if (contactSnapshotTarget) contactProjectionFailed = true
+							diagnostic.errorCode = isMissingKeyError(error)
+								? 'AI_APP_STATE_MISSING_KEY'
+								: aiSyncDiagnosticErrorCodes.has(error?.message)
+									? error.message
+									: 'AI_APP_STATE_SYNC_FAILED'
 							attemptsMap[name] = (attemptsMap[name] || 0) + 1
 
 							const logData = {
@@ -730,6 +928,8 @@ export const makeChatsSocket = (config: SocketConfig) => {
 								// corrupted local state (e.g. LTHash MAC mismatch)
 								forceSnapshotCollections.add(name)
 							}
+						} finally {
+							reportAiSyncDiagnostic(diagnostic)
 						}
 					}
 				}
@@ -738,6 +938,18 @@ export const makeChatsSocket = (config: SocketConfig) => {
 			const { onMutation } = newAppStateChunkHandler(isInitialSync)
 			for (const key in globalMutationMap) {
 				onMutation(globalMutationMap[key]!)
+			}
+
+			if (onContactSnapshot && contactProjection && contactProjectionComplete && !contactProjectionFailed) {
+				try {
+					const projection = contactProjection.result()
+					if (projection) {
+						const pending: any = onContactSnapshot(projection)
+						if (pending && typeof pending.catch === 'function') pending.catch(() => {})
+					}
+				} catch {
+					/* Consumer errors cannot alter the authenticated state commit. */
+				}
 			}
 		}
 	)
@@ -908,6 +1120,10 @@ export const makeChatsSocket = (config: SocketConfig) => {
 	}
 
 	const appPatch = async (patchCreate: WAPatchCreate) => {
+		if (isWasaRootMutation({ index: patchCreate?.index, syncAction: { value: patchCreate?.syncAction } })) {
+			throw new Boom('AI_WASA_OUTBOUND_ROOT_ACTION_UNSUPPORTED')
+		}
+
 		const name = patchCreate.type
 		const myAppStateKeyId = authState.creds.myAppStateKeyId
 		if (!myAppStateKeyId) {
@@ -1203,6 +1419,7 @@ export const makeChatsSocket = (config: SocketConfig) => {
 	}
 
 	const upsertMessage = ev.createBufferedFunction(async (msg: WAMessage, type: MessageUpsertType) => {
+		if (hasOpaqueAiMetadataControl(msg)) return
 		ev.emit('messages.upsert', { messages: [msg], type })
 
 		if (!!msg.pushName) {
@@ -1325,6 +1542,7 @@ export const makeChatsSocket = (config: SocketConfig) => {
 				keyStore: authState.keys,
 				logger,
 				options: config.options,
+				whatsappAi: config.whatsappAi,
 				getMessage
 			})
 		])
