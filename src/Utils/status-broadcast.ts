@@ -1,6 +1,6 @@
 import { Boom } from '@hapi/boom'
 import type { LIDMapping } from '../Types'
-import { isHostedLidUser, isHostedPnUser, isLidUser, isPnUser, jidNormalizedUser } from '../WABinary'
+import { isHostedLidUser, isHostedPnUser, isLidUser, isPnUser, jidDecode, jidNormalizedUser } from '../WABinary'
 
 type ResolveStatusJidListOptions = {
 	statusJidList: string[]
@@ -8,29 +8,41 @@ type ResolveStatusJidListOptions = {
 	getLIDsForPNs: (pns: string[]) => Promise<LIDMapping[] | null>
 }
 
+const isDeviceJid = (jid: string) => typeof jidDecode(jid)?.device === 'number'
+
 /**
  * Resolve status broadcast recipients to LID on LID-migrated accounts.
  * Legacy PN-only accounts keep their existing recipient addressing.
+ *
+ * Device-level JIDs are kept exactly as given: a caller that expands the
+ * devices itself (media statuses hash that exact set into `phash`) has already
+ * chosen the participants, so nothing is translated or added for it. Only
+ * user-level PN recipients are mapped to LID, and our own LID is added only
+ * when no device-level recipient was given.
  */
 export async function resolveStatusJidList({
 	statusJidList,
 	meLid,
 	getLIDsForPNs
 }: ResolveStatusJidListOptions): Promise<string[]> {
-	const recipients = statusJidList.map(jidNormalizedUser)
-
 	if (!meLid) {
-		return [...new Set(recipients)]
+		return [...new Set(statusJidList.map(jid => (isDeviceJid(jid) ? jid : jidNormalizedUser(jid))))]
 	}
 
-	recipients.push(jidNormalizedUser(meLid))
+	const hasDeviceRecipients = statusJidList.some(isDeviceJid)
+	const recipients = statusJidList.map(jid => (isDeviceJid(jid) ? jid : jidNormalizedUser(jid)))
+	if (!hasDeviceRecipients) {
+		recipients.push(jidNormalizedUser(meLid))
+	}
 
-	const pnRecipients = [...new Set(recipients.filter(jid => isPnUser(jid) || isHostedPnUser(jid)))]
+	const pnRecipients = [
+		...new Set(recipients.filter(jid => !isDeviceJid(jid) && (isPnUser(jid) || isHostedPnUser(jid))))
+	]
 	const mappings = pnRecipients.length ? (await getLIDsForPNs(pnRecipients)) || [] : []
 	const lidByPn = new Map(mappings.map(({ pn, lid }) => [jidNormalizedUser(pn), jidNormalizedUser(lid)]))
 
 	const resolved = recipients.map(jid => {
-		if (isLidUser(jid) || isHostedLidUser(jid)) {
+		if (isDeviceJid(jid) || isLidUser(jid) || isHostedLidUser(jid)) {
 			return jid
 		}
 

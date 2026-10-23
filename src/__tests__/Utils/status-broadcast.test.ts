@@ -74,3 +74,36 @@ describe('resolveStatusJidList', () => {
 		expect(getLIDsForPNs).not.toHaveBeenCalled()
 	})
 })
+
+describe('resolveStatusJidList with device-level recipients', () => {
+	it('keeps device-level recipients exactly as given and adds nothing', async () => {
+		const getLIDsForPNs = jest.fn<GetLIDsForPNs>()
+		const devices = ['12345:3@s.whatsapp.net', '77777:0@lid', '77777:12@lid', '88888:2@lid']
+
+		await expect(resolveStatusJidList({ statusJidList: devices, meLid: '88888:1@lid', getLIDsForPNs })).resolves.toEqual(
+			devices
+		)
+
+		expect(getLIDsForPNs).not.toHaveBeenCalled()
+	})
+
+	it('maps only the user-level PN entries in a mixed list', async () => {
+		const getLIDsForPNs = jest.fn<GetLIDsForPNs>().mockResolvedValue([{ pn: '12345@s.whatsapp.net', lid: '54321@lid' }])
+
+		await expect(
+			resolveStatusJidList({
+				statusJidList: ['12345:3@s.whatsapp.net', '12345@s.whatsapp.net', '77777:12@lid'],
+				meLid: '88888:1@lid',
+				getLIDsForPNs
+			})
+		).resolves.toEqual(['12345:3@s.whatsapp.net', '54321@lid', '77777:12@lid'])
+
+		expect(getLIDsForPNs).toHaveBeenCalledWith(['12345@s.whatsapp.net'])
+	})
+
+	it('keeps device-level recipients on a PN-only account', async () => {
+		await expect(
+			resolveStatusJidList({ statusJidList: ['12345:3@s.whatsapp.net'], getLIDsForPNs: jest.fn<GetLIDsForPNs>() })
+		).resolves.toEqual(['12345:3@s.whatsapp.net'])
+	})
+})
