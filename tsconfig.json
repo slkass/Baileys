@@ -9,7 +9,7 @@
     "declarationMap": true,
     "moduleDetection": "force",
 
-    "lib": ["ES2020", "ESNext.Array", "DOM"],
+    "lib": ["ES2020", "ES2024.String", "ESNext.Array", "DOM"],
     "rootDir": "./src",
 
     // ESM Features
