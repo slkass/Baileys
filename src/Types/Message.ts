@@ -13,6 +13,8 @@ export type WAMessage = proto.IWebMessageInfo & {
 	messageStubParameters?: any
 	category?: string
 	retryCount?: number
+	/** Routing / stream facts of a decrypted native-bot reply. No keys, secrets or ciphertext. */
+	whatsappAi?: WhatsAppAiBotMessageMetadata
 }
 export type WAMessageContent = proto.IMessage
 export type WAContactMessage = proto.Message.IContactMessage
@@ -38,6 +40,7 @@ export type WAGenericMediaMessage =
 export const WAMessageStubType = proto.WebMessageInfo.StubType
 export const WAMessageStatus = proto.WebMessageInfo.Status
 import type { ILogger } from '../Utils/logger'
+import type { WhatsAppAiBotMessageMetadata } from '../Utils/whatsapp-ai-messages'
 export type WAMediaPayloadURL = { url: URL | string }
 export type WAMediaPayloadStream = { stream: Readable }
 export type WAMediaUpload = Buffer | WAMediaPayloadStream | WAMediaPayloadURL

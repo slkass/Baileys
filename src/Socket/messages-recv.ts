@@ -55,6 +55,7 @@ import {
 } from '../Utils'
 import { makeMutex } from '../Utils/make-mutex'
 import { makeOfflineNodeProcessor, type MessageType } from '../Utils/offline-node-processor'
+import { readNativeBotPdoMessages } from '../Utils/process-message.js'
 import { buildAckStanza } from '../Utils/stanza-ack'
 import {
 	buildMergedTcTokenIndexWrite,
@@ -65,6 +66,7 @@ import {
 	storeTcTokensFromIqResult,
 	TC_TOKEN_INDEX_KEY
 } from '../Utils/tc-token-utils'
+import { decodeBotMessage, type DecodeBotMessageCallbacks } from '../Utils/whatsapp-ai-messages.js'
 import {
 	areJidsSameUser,
 	type BinaryNode,
@@ -76,6 +78,7 @@ import {
 	getBinaryNodeChildString,
 	getBinaryNodeChildUInt,
 	isJidGroup,
+	isJidMetaAI,
 	isJidNewsletter,
 	isJidStatusBroadcast,
 	isLidUser,
@@ -188,6 +191,10 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 		messageKey: WAMessageKey,
 		msgData?: Partial<WAMessage>
 	): Promise<string | undefined> => {
+		// The one-shot private-history runner also disables retries: do not
+		// generate unrelated placeholder PDOs while that joint opt-in is active.
+		// A normal application with only the persistent history hold is unchanged.
+		if (config.whatsappAi?.consumeAuthenticatedHistoryMessage && maxMsgRetryCount === 0) return
 		if (!authState.creds.me?.id) {
 			throw new Boom('Not authenticated')
 		}
@@ -1582,28 +1589,103 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 		}
 	}
 
+	// This is a scalar transport observation, not sender authentication or routing.
+	// Unknown-origin msmsg must never be attributed to a known bot/persona.
+	const reportAiReceiveDiagnostic = (
+		node: BinaryNode,
+		phase: 'wire' | 'received' | 'decrypted' | 'rejected' | 'processed',
+		code?: string
+	) => {
+		try {
+			if (!config.whatsappAi?.onReceiveDiagnostic) return
+			const bodies: any[] = Array.isArray(node.content)
+				? node.content.filter(child => child?.tag === 'enc' || child?.tag === 'plaintext')
+				: []
+			const hasMsmsg = bodies.some(child => child.tag === 'enc' && child.attrs?.type === 'msmsg')
+			const bot =
+				node.attrs?.from === '1807055946647697@bot'
+					? 'Muse'
+					: node.attrs?.from === '867051314767696@bot'
+						? 'Meta AI'
+						: hasMsmsg
+							? 'Unattributed msmsg'
+							: undefined
+			if (!bot) return
+			const encryption =
+				bodies.length > 1
+					? 'mixed'
+					: !bodies.length
+						? 'none'
+						: bodies[0].tag !== 'enc'
+							? 'other'
+							: bodies[0].attrs?.type === 'msmsg'
+								? 'msmsg'
+								: ['msg', 'pkmsg'].includes(bodies[0].attrs?.type)
+									? 'signal'
+									: 'other'
+			Promise.resolve(
+				config.whatsappAi.onReceiveDiagnostic({
+					bot,
+					phase,
+					encryption,
+					...(code ? { code } : {})
+				})
+			).catch(() => {})
+		} catch {
+			/* A diagnostic must never affect message processing. */
+		}
+	}
+
 	const handleMessage = async (node: BinaryNode) => {
-		const encNode = getBinaryNodeChild(node, 'enc')
-		// TODO: temporary fix for crashes and issues resulting of failed msmsg decryption
-		if (encNode?.attrs.type === 'msmsg') {
-			logger.debug({ key: node.attrs.key }, 'ignored msmsg')
-			await sendMessageAck(node, NACK_REASONS.MissingMessageSecret)
-			return
+		const hasMsmsg =
+			Array.isArray(node.content) && node.content.some(child => child?.tag === 'enc' && child.attrs?.type === 'msmsg')
+		const reportAiReceive = (phase: 'received' | 'decrypted' | 'rejected' | 'processed', code?: string) =>
+			reportAiReceiveDiagnostic(node, phase, code)
+		reportAiReceive('received')
+		let decodedAi: Awaited<ReturnType<typeof decodeBotMessage>> | undefined
+		if (hasMsmsg) {
+			try {
+				decodedAi = await decodeBotMessage(
+					node,
+					{ ownLid: authState.creds.me?.lid },
+					(config.whatsappAi || {}) as DecodeBotMessageCallbacks
+				)
+			} catch (error) {
+				// msmsg is not Signal: never emit an unauthenticated body or send Signal retry receipts.
+				const reason =
+					(error as any)?.nackReason === NACK_REASONS.InvalidProtobuf
+						? NACK_REASONS.InvalidProtobuf
+						: NACK_REASONS.MissingMessageSecret
+				reportAiReceive(
+					'rejected',
+					error instanceof Error && typeof (error as any).code === 'string' ? (error as any).code : 'UNKNOWN'
+				)
+				logger.warn({ reason }, 'AI reply unavailable')
+				await sendMessageAck(node, reason)
+				return
+			}
 		}
 
 		let acked = false
+		let receiptAfterUpsert: (() => Promise<void>) | undefined
+		let authenticatedAiPdo = false
 
 		try {
+			const historyOwnPn = authState.creds.me!.id
+			const historyOwnLid = authState.creds.me!.lid || ''
 			const {
 				fullMessage: msg,
 				category,
 				author,
-				decrypt
-			} = decryptMessageNode(node, authState.creds.me!.id, authState.creds.me!.lid || '', signalRepository, logger)
+				decrypt,
+				getHistorySyncTransport,
+				getOwnSignalPdoTransport,
+				getAiMetadataTransportMessage
+			} = decryptMessageNode(node, historyOwnPn, historyOwnLid, signalRepository, logger)
 
 			const alt = msg.key.participantAlt || msg.key.remoteJidAlt
 			// store new mappings we didn't have before
-			if (!!alt) {
+			if (!!alt && !isJidMetaAI(msg.key.remoteJid!)) {
 				const altServer = jidDecode(alt)?.server
 				const primaryJid = msg.key.participant || msg.key.remoteJid!
 				if (altServer === 'lid') {
@@ -1618,9 +1700,277 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 			}
 
 			await messageMutex.mutex(async () => {
-				await decrypt()
+				if (decodedAi) {
+					msg.message = decodedAi.message
+					// Routing/stream facts only. No keys, secret or raw ciphertext cross the public boundary.
+					msg.whatsappAi = decodedAi.metadata
+				} else {
+					await decrypt()
+				}
 
-				if (msg.key?.remoteJid && msg.key?.id && msg.message && messageRetryManager) {
+				if (msg.message && (msg.messageStubType === null || msg.messageStubType === undefined))
+					reportAiReceive('decrypted', msg.message.secretEncryptedMessage ? 'AI_ENCRYPTED_INNER_BODY' : undefined)
+				else if (msg.messageStubType !== null && msg.messageStubType !== undefined)
+					reportAiReceive('rejected', 'SIGNAL_DECRYPT_FAILED')
+				// Opt-in private history consumption is awaited, unlike the type35
+				// observer. A recognized history control must never fall through
+				// to the legacy unbounded decoder when this mode is active.
+				let privateHistoryHandled = false
+				if (
+					config.whatsappAi?.consumeAuthenticatedHistoryMessage &&
+					(getHistoryMsg(msg.message!) || msg.message?.protocolMessage?.type === 5)
+				) {
+					const bodies: any[] = Array.isArray(node.content)
+						? node.content.filter(child => child?.tag === 'enc' || child?.tag === 'plaintext')
+						: []
+					const body = bodies[0]
+					const transport = getHistorySyncTransport()
+					const isOwnHistoryJid = (jid: unknown) => {
+						if (typeof jid !== 'string' || !/^[1-9]\d{0,31}(?::(?:0|[1-9]\d{0,4}))?@(s\.whatsapp\.net|lid)$/.test(jid))
+							return false
+						const bare = jidNormalizedUser(jid)
+						return (
+							bare === jidNormalizedUser(historyOwnPn) || (historyOwnLid && bare === jidNormalizedUser(historyOwnLid))
+						)
+					}
+
+					const identityCurrent = () =>
+						authState.creds.me?.id === historyOwnPn && (authState.creds.me?.lid || '') === historyOwnLid
+					if (
+						decodedAi ||
+						hasMsmsg ||
+						bodies.length !== 1 ||
+						body?.tag !== 'enc' ||
+						!['msg', 'pkmsg'].includes(body.attrs?.type) ||
+						!(body.content instanceof Uint8Array) ||
+						!body.content.byteLength ||
+						(msg.messageStubType !== null && msg.messageStubType !== undefined) ||
+						msg.messageStubParameters?.length ||
+						msg.key.fromMe !== true ||
+						msg.key.participant ||
+						node.attrs.participant ||
+						!isOwnHistoryJid(author) ||
+						!isOwnHistoryJid(msg.key.remoteJid) ||
+						[
+							msg.key.remoteJidAlt,
+							msg.key.participantAlt,
+							node.attrs.recipient,
+							extractAddressingContext(node).recipientAlt
+						].some(jid => jid !== null && jid !== undefined && !isOwnHistoryJid(jid)) ||
+						!transport ||
+						(transport.deviceSentMessage && !isOwnHistoryJid(transport.destinationJid)) ||
+						msg.message?.protocolMessage?.type !== 5 ||
+						!msg.message.protocolMessage.historySyncNotification ||
+						!identityCurrent()
+					) {
+						acked = true
+						await sendMessageAck(node, NACK_REASONS.InvalidProtobuf)
+						return
+					}
+
+					try {
+						const result = await config.whatsappAi.consumeAuthenticatedHistoryMessage(msg, { senderJid: author })
+						if (result?.handled !== true || !identityCurrent()) throw new Error('AI_HISTORY_NOT_HANDLED')
+						privateHistoryHandled = true
+					} catch {
+						// No arbitrary sink error, notification, URL or media key in logs.
+						acked = true
+						await sendMessageAck(node, NACK_REASONS.DBOperationFailed)
+						return
+					}
+				}
+
+				if (config.whatsappAi?.ingestMessage && msg.message && !privateHistoryHandled) {
+					let aiPdoMessages
+					try {
+						aiPdoMessages = readNativeBotPdoMessages(msg.message)
+					} catch {
+						acked = true
+						await sendMessageAck(node, NACK_REASONS.InvalidProtobuf)
+						return
+					}
+
+					if (aiPdoMessages.length) {
+						const bodies: any[] = Array.isArray(node.content)
+							? node.content.filter(child => child?.tag === 'enc' || child?.tag === 'plaintext')
+							: []
+						const body = bodies[0]
+						const transport = getOwnSignalPdoTransport()
+						const isOwnPdoJid = (jid: unknown) => {
+							if (
+								typeof jid !== 'string' ||
+								!/^[1-9]\d{0,31}(?::(?:0|[1-9]\d{0,4}))?@(s\.whatsapp\.net|lid)$/.test(jid)
+							)
+								return false
+							const bare = jidNormalizedUser(jid)
+							return (
+								bare === jidNormalizedUser(historyOwnPn) || (historyOwnLid && bare === jidNormalizedUser(historyOwnLid))
+							)
+						}
+
+						if (
+							decodedAi ||
+							hasMsmsg ||
+							bodies.length !== 1 ||
+							body?.tag !== 'enc' ||
+							!['msg', 'pkmsg'].includes(body.attrs?.type) ||
+							!(body.content instanceof Uint8Array) ||
+							!body.content.byteLength ||
+							(msg.messageStubType !== null && msg.messageStubType !== undefined) ||
+							msg.messageStubParameters?.length ||
+							msg.key.fromMe !== true ||
+							msg.key.participant ||
+							node.attrs.participant ||
+							!isOwnPdoJid(author) ||
+							!isOwnPdoJid(msg.key.remoteJid) ||
+							[
+								msg.key.remoteJidAlt,
+								msg.key.participantAlt,
+								node.attrs.recipient,
+								extractAddressingContext(node).recipientAlt
+							].some(jid => jid !== null && jid !== undefined && !isOwnPdoJid(jid)) ||
+							!transport ||
+							(transport.deviceSentMessage && !isOwnPdoJid(transport.destinationJid)) ||
+							msg.message?.protocolMessage?.type !== 17 ||
+							authState.creds.me?.id !== historyOwnPn ||
+							(authState.creds.me?.lid || '') !== historyOwnLid
+						) {
+							acked = true
+							await sendMessageAck(node, NACK_REASONS.InvalidProtobuf)
+							return
+						}
+
+						authenticatedAiPdo = true
+					}
+				}
+
+				if (msg.message && !privateHistoryHandled) {
+					try {
+						await config.whatsappAi?.ingestMessage?.(msg, {
+							senderJid: author,
+							...(authenticatedAiPdo ? { authenticatedOwnSignalPdo: true as const } : {})
+						})
+						if (authenticatedAiPdo) {
+							config.whatsappAi?.assertCurrent?.()
+							if (authState.creds.me?.id !== historyOwnPn || (authState.creds.me?.lid || '') !== historyOwnLid)
+								throw new Error('AI_PDO_SCOPE_STALE')
+						}
+					} catch {
+						acked = true
+						reportAiReceive('rejected', 'AI_SECRET_INGEST_FAILED')
+						await sendMessageAck(node, NACK_REASONS.DBOperationFailed)
+						return
+					}
+				}
+
+				// This is deliberately separate from ingestMessage: that callback also
+				// processes history/plaintext. Only a successful, single Signal body
+				// can reach this optional private diagnostic. No public emit or log.
+				if (
+					config.whatsappAi?.onAuthenticatedMetadataMessage &&
+					!decodedAi &&
+					!hasMsmsg &&
+					!Object.prototype.hasOwnProperty.call(node.attrs, 'offline') &&
+					msg.key?.fromMe === true &&
+					(msg.messageStubType === null || msg.messageStubType === undefined) &&
+					(!msg.messageStubParameters || msg.messageStubParameters.length === 0) &&
+					msg.message?.protocolMessage?.type === 35 &&
+					msg.message.protocolMessage.aiMetadataOperation?.hatchMetadataSync
+				) {
+					const bodies: any[] = Array.isArray(node.content)
+						? node.content.filter(child => child?.tag === 'enc' || child?.tag === 'plaintext')
+						: []
+					const body = bodies[0]
+					const metadataMessage = getAiMetadataTransportMessage()
+					const isOwnMetadataSender = (jid: unknown) => {
+						if (typeof jid !== 'string' || !/^[1-9]\d{0,31}(?::(?:0|[1-9]\d{0,4}))?@(s\.whatsapp\.net|lid)$/.test(jid))
+							return false
+						const device = jid.match(/:(\d+)@/)
+						if (device && Number(device[1]) > 65535) return false
+						const bare = jidNormalizedUser(jid)
+						return (
+							bare === jidNormalizedUser(historyOwnPn) || (historyOwnLid && bare === jidNormalizedUser(historyOwnLid))
+						)
+					}
+
+					// The generic decoder deliberately drops alternate fields for @bot.
+					// Check original transport alternates here so a conflicting target or
+					// author cannot disappear before the private source projector runs.
+					const metadataAddressing = extractAddressingContext(node)
+					const sameMetadataTarget = (jid: unknown) =>
+						jid === metadataMessage?.key?.remoteJid ||
+						(isOwnMetadataSender(jid) && isOwnMetadataSender(metadataMessage?.key?.remoteJid))
+					if (
+						metadataMessage &&
+						isOwnMetadataSender(author) &&
+						!msg.key.participant &&
+						!node.attrs.participant &&
+						(metadataAddressing.senderAlt === null ||
+							metadataAddressing.senderAlt === undefined ||
+							isOwnMetadataSender(metadataAddressing.senderAlt)) &&
+						(metadataAddressing.recipientAlt === null ||
+							metadataAddressing.recipientAlt === undefined ||
+							sameMetadataTarget(metadataAddressing.recipientAlt)) &&
+						authState.creds.me?.id === historyOwnPn &&
+						(authState.creds.me?.lid || '') === historyOwnLid &&
+						bodies.length === 1 &&
+						body.tag === 'enc' &&
+						(body.attrs?.type === 'msg' || body.attrs?.type === 'pkmsg') &&
+						body.content instanceof Uint8Array &&
+						body.content.byteLength > 0
+					) {
+						try {
+							// Do not await or propagate a diagnostic sink failure: its
+							// opt-in caller must not delay receipts, NACK or retry.
+							Promise.resolve(
+								config.whatsappAi.onAuthenticatedMetadataMessage(metadataMessage, { senderJid: author })
+							).catch(() => {})
+						} catch {
+							/* No arbitrary diagnostic errors enter logs. */
+						}
+					}
+				}
+
+				// Hatch metadata sent by the native bot itself: msmsg authenticated with
+				// the prompt's message secret, or one Signal body from the bot. Private
+				// seam only; the app re-validates the exact bot identity and shape.
+				if (
+					config.whatsappAi?.onAuthenticatedBotMetadataMessage &&
+					msg.key?.fromMe === false &&
+					(msg.messageStubType === null || msg.messageStubType === undefined) &&
+					(!msg.messageStubParameters || msg.messageStubParameters.length === 0) &&
+					typeof author === 'string' &&
+					/^[1-9]\d{0,31}@bot$/.test(author) &&
+					msg.key.remoteJid === author &&
+					!msg.key.participant &&
+					!node.attrs.participant &&
+					msg.message?.protocolMessage?.type === 35 &&
+					msg.message.protocolMessage.aiMetadataOperation?.hatchMetadataSync
+				) {
+					const botBodies: any[] = Array.isArray(node.content)
+						? node.content.filter(child => child?.tag === 'enc' || child?.tag === 'plaintext')
+						: []
+					const signalBody =
+						!decodedAi &&
+						!hasMsmsg &&
+						botBodies.length === 1 &&
+						botBodies[0].tag === 'enc' &&
+						(botBodies[0].attrs?.type === 'msg' || botBodies[0].attrs?.type === 'pkmsg')
+					if (decodedAi || signalBody) {
+						try {
+							Promise.resolve(
+								config.whatsappAi.onAuthenticatedBotMetadataMessage(msg, {
+									senderJid: author,
+									encryption: decodedAi ? 'msmsg' : 'signal'
+								})
+							).catch(() => {})
+						} catch {
+							/* No arbitrary diagnostic errors enter logs. */
+						}
+					}
+				}
+
+				if (!privateHistoryHandled && msg.key?.remoteJid && msg.key?.id && msg.message && messageRetryManager) {
 					messageRetryManager.addRecentMessage(msg.key.remoteJid, msg.key.id, msg.message)
 				}
 
@@ -1747,22 +2097,26 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 							// message was sent by us from a different device
 							type = 'sender'
 							// need to specially handle this case
-							if (isLidUser(msg.key.remoteJid!) || isLidUser(msg.key.remoteJidAlt)) {
+							if (isJidMetaAI(msg.key.remoteJid!) || isLidUser(msg.key.remoteJid!) || isLidUser(msg.key.remoteJidAlt)) {
 								participant = author // TODO: investigate sending receipts to LIDs and not PNs
 							}
 						} else if (!sendActiveReceipts) {
 							type = 'inactive'
 						}
 
-						acked = true
-						await sendReceipt(msg.key.remoteJid!, participant!, [msg.key.id!], type)
+						const acknowledge = async () => {
+							await sendReceipt(msg.key.remoteJid!, participant!, [msg.key.id!], type)
+							if (getHistoryMsg(msg.message!)) {
+								const jid = jidNormalizedUser(msg.key.remoteJid!)
+								await sendReceipt(jid, undefined, [msg.key.id!], 'hist_sync')
+							}
 
-						// send ack for history message
-						const isAnyHistoryMsg = getHistoryMsg(msg.message!)
-						if (isAnyHistoryMsg) {
-							const jid = jidNormalizedUser(msg.key.remoteJid!)
-							await sendReceipt(jid, undefined, [msg.key.id!], 'hist_sync') // TODO: investigate
+							acked = true
 						}
+
+						// History contains private reply/root keys: do not confirm processing before durable ingestion.
+						if (getHistoryMsg(msg.message!) || authenticatedAiPdo) receiptAfterUpsert = acknowledge
+						else await acknowledge()
 					} else {
 						acked = true
 						await sendMessageAck(node)
@@ -1770,16 +2124,34 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 					}
 				}
 
+				if (privateHistoryHandled) {
+					// The encrypted private journal is durable. Do not emit/upsert,
+					// decode history, update chats, or mark processed history here.
+					if (receiptAfterUpsert) await receiptAfterUpsert()
+					return
+				}
+
 				cleanMessage(msg, authState.creds.me!.id, authState.creds.me!.lid!)
 
 				await upsertMessage(msg, node.attrs.offline ? 'append' : 'notify')
+				if (authenticatedAiPdo) {
+					config.whatsappAi?.assertCurrent?.()
+					if (authState.creds.me?.id !== historyOwnPn || (authState.creds.me?.lid || '') !== historyOwnLid)
+						throw new Error('AI_PDO_SCOPE_STALE')
+				}
+
+				if (msg.message && (msg.messageStubType === null || msg.messageStubType === undefined))
+					reportAiReceive('processed')
+				if (receiptAfterUpsert) await receiptAfterUpsert()
 			})
 		} catch (error) {
-			logger.error({ error, node: binaryNodeToString(node) }, 'error in handling message')
+			reportAiReceive('rejected', 'AI_POST_DECODE_FAILED')
+			logger.error({ tag: node.tag, reason: 'MESSAGE_PROCESSING_FAILED' }, 'error in handling message')
 			if (!acked) {
-				await sendMessageAck(node, NACK_REASONS.UnhandledError).catch(ackErr =>
-					logger.error({ ackErr }, 'failed to ack message after error')
-				)
+				await sendMessageAck(
+					node,
+					authenticatedAiPdo ? NACK_REASONS.DBOperationFailed : NACK_REASONS.UnhandledError
+				).catch(ackErr => logger.error({ ackErr }, 'failed to ack message after error'))
 			}
 		}
 	}
@@ -1997,6 +2369,7 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 
 	// recv a message
 	ws.on('CB:message', async (node: BinaryNode) => {
+		reportAiReceiveDiagnostic(node, 'wire')
 		await processNode('message', node, 'processing message', handleMessage)
 	})
 
