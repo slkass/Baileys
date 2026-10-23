@@ -30,7 +30,90 @@ export type PossiblyExtendedCacheStore = CacheStore & {
 
 export type PatchedMessageWithRecipientJID = proto.IMessage & { recipientJid?: string }
 
+export type WhatsAppAiSyncDiagnostic = {
+	collection: 'critical_unblock_low' | 'regular_high' | 'regular_low' | 'critical_block' | 'regular'
+	snapshot: boolean
+	patchCount: number
+	rootMutationCount: number
+	/** Authenticated decoded version, or previous cached version when decode failed. */
+	version: string | null
+	errorCode:
+		| 'AI_APP_STATE_SNAPSHOT_ABSENT'
+		| 'AI_APP_STATE_COLLECTION_MISSING'
+		| 'AI_APP_STATE_SNAPSHOT_ROLLBACK'
+		| 'AI_APP_STATE_INVALID_SNAPSHOT_MAC'
+		| 'AI_APP_STATE_INVALID_PATCH'
+		| 'AI_APP_STATE_INVALID_PATCH_SNAPSHOT_MAC'
+		| 'AI_APP_STATE_INVALID_RECORD_KEY'
+		| 'AI_APP_STATE_INVALID_VALUE_MAC'
+		| 'AI_APP_STATE_INVALID_RECORD_CIPHERTEXT'
+		| 'AI_APP_STATE_MISSING_KEY'
+		| 'AI_WASA_DURABLE_APPLY_FAILED'
+		| 'AI_APP_STATE_SYNC_FAILED'
+		| null
+}
+
+/** Private main-process callbacks for the pinned direct-native-bot extension. */
+export type WhatsAppAiConfig = {
+	assertCurrent?(): void
+	/** Scalar observation only, not authentication; wire precedes ignore/offline queue. No bodies, IDs or secrets. */
+	onReceiveDiagnostic?(diagnostic: {
+		bot: 'Muse' | 'Meta AI' | 'Unattributed msmsg'
+		phase: 'wire' | 'received' | 'decrypted' | 'rejected' | 'processed'
+		encryption: 'msmsg' | 'signal' | 'mixed' | 'other' | 'none'
+		code?: string
+	}): void | Promise<void>
+	onSyncDiagnostic?(diagnostic: WhatsAppAiSyncDiagnostic): void | Promise<void>
+	putMessageSecret(input: {
+		chatJid: string
+		senderJid: string
+		messageId: string
+		secret: Uint8Array
+	}): void | Promise<void>
+	getMessageSecret(input: {
+		chatJid: string
+		senderJid: string
+		messageId: string
+	}): Uint8Array | null | Promise<Uint8Array | null>
+	resolveTargetSecret(input: {
+		chatJid: string
+		senderJid: string
+		messageId: string
+	}): Uint8Array | null | Promise<Uint8Array | null>
+	getActiveWasaRoot(
+		botJid: string
+	): { id: string; rootSecret: Uint8Array } | null | Promise<{ id: string; rootSecret: Uint8Array } | null>
+	applyWasaRootMutation(input: {
+		botJid: string
+		ownLid: string
+		entries: { id: string; rootSecret: Uint8Array; epoch: string; status: 'ACTIVE' | 'INACTIVE' }[]
+		appStateCollection: string
+		appStateVersion: string
+	}): void | Promise<void>
+	/** authenticatedOwnSignalPdo is receiver-only attestation, never a public WMI field. */
+	ingestMessage(
+		message: proto.IWebMessageInfo,
+		context?: { senderJid?: string; authenticatedOwnSignalPdo?: true }
+	): unknown
+	/** Opt-in private diagnostic; live single-Signal self controls only, never history/plaintext. */
+	onAuthenticatedMetadataMessage?(message: proto.IWebMessageInfo, context: { senderJid: string }): void | Promise<void>
+	/** Private: Hatch type-35 metadata whose sender is the native bot itself (msmsg-authenticated or one Signal body). */
+	onAuthenticatedBotMetadataMessage?(
+		message: proto.IWebMessageInfo,
+		context: { senderJid: string; encryption: 'msmsg' | 'signal' }
+	): void | Promise<void>
+	/** Opt-in strict self-Signal history mode: await durable private journal, then ACK; never a public event. */
+	consumeAuthenticatedHistoryMessage?(
+		message: proto.IWebMessageInfo,
+		context: { senderJid: string }
+	): Promise<{ handled: true }>
+}
+
 export type SocketConfig = {
+	/** Not exposed through renderer, IPC or cloud APIs. */
+	whatsappAi?: WhatsAppAiConfig
+	/** Report a LID-migrated local database in the login payload (default false). */
+	lidDbMigrated?: boolean
 	/** the WS url to connect to WA */
 	waWebSocketUrl: string | URL
 	/** Fails the connection if the socket times out in this interval */

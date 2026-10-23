@@ -79,8 +79,8 @@ export const generateLoginNode = (userJid: string, config: SocketConfig): proto.
 		pull: true,
 		username: +user,
 		device: device,
-		// TODO: investigate (hard set as false atm)
-		lidDbMigrated: false
+		// Opt-in per socket: whatsmeow reports true; Baileys historically hard-set false.
+		lidDbMigrated: config.lidDbMigrated === true
 	}
 	return proto.ClientPayload.fromObject(payload)
 }
@@ -126,7 +126,11 @@ export const generateRegistrationNode = (
 			supportMessageAssociation: true,
 			supportGroupHistory: false,
 			onDemandReady: undefined,
-			supportGuestChat: undefined
+			supportGuestChat: undefined,
+			// Hatch/Muse and Manus bot chats are only fanned out to companions that
+			// declare support at registration (DeviceProps is not resent on login).
+			supportManusHistory: true,
+			supportHatchHistory: true
 		},
 		version: {
 			primary: 10,
