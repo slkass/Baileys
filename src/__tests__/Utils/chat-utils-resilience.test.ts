@@ -8,10 +8,10 @@ import { decodeSyncdMutations, decodeSyncdSnapshot, encodeSyncdPatch, newLTHashS
  * Resilience tests for app-state-sync decode paths.
  *
  * Covers:
- *  - decodeSyncdMutations skips undecryptable records instead of aborting
- *    (key-not-found, HMAC mismatch, AES decrypt failure).
- *  - decodeSyncdSnapshot soft-fails the aggregate LTHash MAC verify when
- *    records were skipped, rather than throwing and losing the whole snapshot.
+ *  - Without MAC validation, decodeSyncdMutations skips undecryptable records
+ *    instead of aborting (AES decrypt failure) and keeps the good ones.
+ *  - With MAC validation, any record or aggregate LTHash MAC failure fails
+ *    closed: a partially authenticated state is never returned.
  */
 
 const NAME: WAPatchName = 'regular'
@@ -58,7 +58,7 @@ const collector = () => {
 }
 
 describe('decodeSyncdMutations resilience', () => {
-	it('skips a record whose content HMAC does not verify (no throw)', async () => {
+	it('rejects a record whose content HMAC does not verify', async () => {
 		const initial = newLTHashState()
 		const { record } = await encodeValidRecord(initial)
 
@@ -71,9 +71,9 @@ describe('decodeSyncdMutations resilience', () => {
 		}
 		const { seen, onMutation } = collector()
 
-		const result = await decodeSyncdMutations([tampered], initial, getAppStateSyncKey, onMutation, true)
-
-		expect(result).toBeDefined()
+		await expect(decodeSyncdMutations([tampered], initial, getAppStateSyncKey, onMutation, true)).rejects.toThrow(
+			'AI_APP_STATE_INVALID_VALUE_MAC'
+		)
 		expect(seen.length).toBe(0)
 	})
 
@@ -99,13 +99,32 @@ describe('decodeSyncdMutations resilience', () => {
 		expect(seen.length).toBe(0)
 	})
 
-	it('processes good records alongside a bad one in the same batch', async () => {
+	it('processes good records alongside an undecryptable one without MAC validation', async () => {
 		const initial = newLTHashState()
 		const { record: good1, newState: s1 } = await encodeValidRecord(initial)
 		const { record: good2 } = await encodeValidRecord(s1)
 
-		// "Bad" record uses the right key but has a tampered HMAC blob — exercises
-		// the record-level corruption skip path (NOT missing-key, which now propagates).
+		// "Bad" record uses the right key but a non-block-aligned ciphertext, so it
+		// exercises the record-level corruption skip path (NOT missing-key, which propagates).
+		const bad: proto.ISyncdRecord = {
+			keyId: good1.keyId,
+			value: { blob: Buffer.concat([randomBytes(17), randomBytes(32)]) },
+			index: { blob: randomBytes(32) }
+		}
+		const { seen, onMutation } = collector()
+
+		const result = await decodeSyncdMutations([good1, bad, good2], initial, getAppStateSyncKey, onMutation, false)
+
+		expect(result).toBeDefined()
+		// Both valid records should have been emitted via onMutation.
+		expect(seen.length).toBe(2)
+	})
+
+	it('rejects the whole batch when one record fails MAC validation', async () => {
+		const initial = newLTHashState()
+		const { record: good1, newState: s1 } = await encodeValidRecord(initial)
+		const { record: good2 } = await encodeValidRecord(s1)
+
 		const tamperedBlob = Buffer.from(good1.value!.blob!)
 		tamperedBlob[tamperedBlob.length - 1] = (tamperedBlob[tamperedBlob.length - 1]! ^ 0xff) & 0xff
 		const bad: proto.ISyncdRecord = {
@@ -113,22 +132,19 @@ describe('decodeSyncdMutations resilience', () => {
 			value: { blob: tamperedBlob },
 			index: { blob: randomBytes(32) }
 		}
-		const { seen, onMutation } = collector()
+		const { onMutation } = collector()
 
-		const result = await decodeSyncdMutations([good1, bad, good2], initial, getAppStateSyncKey, onMutation, true)
-
-		expect(result).toBeDefined()
-		// Both valid records should have been emitted via onMutation.
-		expect(seen.length).toBe(2)
+		await expect(
+			decodeSyncdMutations([good1, bad, good2], initial, getAppStateSyncKey, onMutation, true)
+		).rejects.toThrow('AI_APP_STATE_INVALID_VALUE_MAC')
 	})
 })
 
 describe('decodeSyncdSnapshot resilience', () => {
-	it('warns and returns partial state when aggregate LTHash MAC verify fails', async () => {
+	it('fails closed when the aggregate LTHash MAC verify fails', async () => {
 		// Encode a valid record so we have a realistic snapshot shape, then
 		// deliberately corrupt snapshot.mac so the aggregate LTHash verify fails.
-		// Without the softening, this throws `failed to verify LTHash ... from snapshot`
-		// and the whole syncd-state decode aborts (the primary user-visible symptom).
+		// The caller restarts from a fresh snapshot instead of keeping this state.
 		const initial = newLTHashState()
 		const { record, patch } = await encodeValidRecord(initial)
 
@@ -146,21 +162,16 @@ describe('decodeSyncdSnapshot resilience', () => {
 		const warn = jest.fn()
 		const logger = { warn, debug: jest.fn(), trace: jest.fn(), info: jest.fn(), error: jest.fn() }
 
-		const { state, mutationMap } = await decodeSyncdSnapshot(
-			NAME,
-			snapshot,
-			getAppStateSyncKey,
-			undefined,
-			true,
-			logger as unknown as Parameters<typeof decodeSyncdSnapshot>[5]
-		)
-
-		expect(state).toBeDefined()
-		expect(warn).toHaveBeenCalledTimes(1)
-		const call = warn.mock.calls[0] as [Record<string, unknown>, string]
-		expect(call[0]).toMatchObject({ name: NAME })
-		expect(call[1]).toMatch(/LTHash verification failed/)
-		// The valid record should still have been processed into the mutation map.
-		expect(Object.keys(mutationMap).length).toBe(1)
+		await expect(
+			decodeSyncdSnapshot(
+				NAME,
+				snapshot,
+				getAppStateSyncKey,
+				undefined,
+				true,
+				logger as unknown as Parameters<typeof decodeSyncdSnapshot>[5]
+			)
+		).rejects.toThrow('AI_APP_STATE_INVALID_SNAPSHOT_MAC')
+		expect(warn).not.toHaveBeenCalled()
 	})
 })

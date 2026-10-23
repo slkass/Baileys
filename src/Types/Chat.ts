@@ -47,6 +47,8 @@ export type BotListInfo = {
 export type ChatMutation = {
 	syncAction: proto.ISyncActionData
 	index: string[]
+	/** SET or REMOVE; absent when the record carried no operation. */
+	operation?: proto.SyncdMutation.SyncdOperation | null
 }
 
 export type WAPatchCreate = {

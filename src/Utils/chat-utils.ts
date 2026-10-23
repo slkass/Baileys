@@ -20,12 +20,14 @@ import {
 	type MessageLabelAssociation
 } from '../Types/LabelAssociation'
 import { type BinaryNode, getBinaryNodeChild, getBinaryNodeChildren, isJidGroup, jidNormalizedUser } from '../WABinary'
+import { ContactSnapshotProjection } from './contact-snapshot-projection.js'
 import { aesDecrypt, aesEncrypt, hmacSign } from './crypto'
 import { toNumber } from './generics'
 import type { ILogger } from './logger'
 import { LT_HASH_ANTI_TAMPERING } from './lt-hash'
 import { downloadContentFromMessage } from './messages-media'
 import { emitSyncActionResults, processContactAction } from './sync-action-utils'
+import { assertWasaAppStateVersion, isWasaRootMutation } from './whatsapp-ai-state.js'
 
 type FetchAppStateSyncKey = (keyId: string) => Promise<proto.Message.IAppStateSyncKeyData | null | undefined>
 
@@ -242,6 +244,14 @@ export const decodeSyncdMutations = async (
 		// if it's a syncdmutation, get the operation property
 		// otherwise, if it's only a record -- it'll be a SET mutation
 		const operation = 'operation' in msgMutation ? msgMutation.operation : proto.SyncdMutation.SyncdOperation.SET
+		if (
+			validateMacs &&
+			operation !== proto.SyncdMutation.SyncdOperation.SET &&
+			operation !== proto.SyncdMutation.SyncdOperation.REMOVE
+		) {
+			throw new Boom('AI_APP_STATE_INVALID_OPERATION')
+		}
+
 		const record =
 			'record' in msgMutation && !!msgMutation.record ? msgMutation.record : (msgMutation as proto.ISyncdRecord)
 
@@ -251,8 +261,9 @@ export const decodeSyncdMutations = async (
 		} catch (err) {
 			// Missing-key errors must propagate so the orchestrator can park the
 			// collection (Blocked) and retry when APP_STATE_SYNC_KEY_SHARE arrives.
-			// Other errors → individual record corruption, skip and keep going.
+			// Strict verification must never commit a partial authenticated state.
 			if (isMissingKeyError(err)) throw err
+			if (validateMacs) throw new Boom('AI_APP_STATE_INVALID_RECORD_KEY')
 			continue
 		}
 
@@ -262,8 +273,7 @@ export const decodeSyncdMutations = async (
 		if (validateMacs) {
 			const contentHmac = generateMac(operation!, encContent, record.keyId!.id!, key.valueMacKey)
 			if (Buffer.compare(contentHmac, ogValueMac) !== 0) {
-				// HMAC verification failed — skip this record
-				continue
+				throw new Boom('AI_APP_STATE_INVALID_VALUE_MAC')
 			}
 		}
 
@@ -271,7 +281,7 @@ export const decodeSyncdMutations = async (
 		try {
 			result = aesDecrypt(encContent, key.valueEncryptionKey)
 		} catch {
-			// decrypt failed — skip this record instead of aborting
+			if (validateMacs) throw new Boom('AI_APP_STATE_INVALID_RECORD_CIPHERTEXT')
 			continue
 		}
 
@@ -285,7 +295,7 @@ export const decodeSyncdMutations = async (
 		}
 
 		const indexStr = Buffer.from(syncAction.index!).toString()
-		onMutation({ syncAction, index: JSON.parse(indexStr) })
+		onMutation({ syncAction, index: JSON.parse(indexStr), operation })
 
 		ltGenerator.mix({
 			indexMac: record.index!.blob!,
@@ -425,9 +435,16 @@ export const decodeSyncdSnapshot = async (
 	getAppStateSyncKey: FetchAppStateSyncKey,
 	minimumVersionNumber: number | undefined,
 	validateMacs = true,
-	logger?: ILogger
+	logger?: ILogger,
+	contactSnapshotTarget?: string,
+	contactSnapshotLid?: string
 ) => {
+	const contactProjection =
+		validateMacs === true && name === 'critical_unblock_low' && typeof contactSnapshotTarget === 'string'
+			? new ContactSnapshotProjection(contactSnapshotTarget, contactSnapshotLid)
+			: undefined
 	const newState = newLTHashState()
+	if (validateMacs) assertWasaAppStateVersion(snapshot.version?.version)
 	newState.version = toNumber(snapshot.version!.version)
 
 	const mutationMap: ChatMutationMap = {}
@@ -437,12 +454,18 @@ export const decodeSyncdSnapshot = async (
 		snapshot.records!,
 		newState,
 		getAppStateSyncKey,
-		areMutationsRequired
-			? mutation => {
-					const index = mutation.syncAction.index?.toString()
-					mutationMap[index!] = mutation
+		mutation => {
+			contactProjection?.collect(mutation)
+			// Private roots must replay even when generic UI events are suppressed.
+			if (areMutationsRequired || isWasaRootMutation(mutation)) {
+				const index = mutation.syncAction.index?.toString()
+				if (mutationMap[index!] && (isWasaRootMutation(mutation) || isWasaRootMutation(mutationMap[index!]))) {
+					throw new Boom('AI_WASA_DUPLICATE_ROOT_INDEX')
 				}
-			: () => {},
+
+				mutationMap[index!] = mutation
+			}
+		},
 		validateMacs
 	)
 	newState.hash = hash
@@ -458,21 +481,14 @@ export const decodeSyncdSnapshot = async (
 		const result = mutationKeys(keyEnc.keyData!)
 		const computedSnapshotMac = generateSnapshotMac(newState.hash, newState.version, name, result.snapshotMacKey)
 		if (Buffer.compare(snapshot.mac!, computedSnapshotMac) !== 0) {
-			// LTHash verification may fail when decodeSyncdMutations skipped undecryptable
-			// records (poisoned server-side snapshot); the aggregate client hash diverges
-			// from the server-computed mac. Fall through with a warning so the session stays
-			// alive with partial state, symmetric to how decodePatches handles its own
-			// LTHash mismatch a few lines below.
-			logger?.warn(
-				{ name, version: newState.version },
-				'LTHash verification failed on snapshot, continuing with partial state'
-			)
+			throw new Boom('AI_APP_STATE_INVALID_SNAPSHOT_MAC')
 		}
 	}
 
 	return {
 		state: newState,
-		mutationMap
+		mutationMap,
+		...(contactProjection ? { contactProjection } : {})
 	}
 }
 
@@ -484,8 +500,15 @@ export const decodePatches = async (
 	options: RequestInit,
 	minimumVersionNumber?: number,
 	logger?: ILogger,
-	validateMacs = true
+	validateMacs = true,
+	previousContactProjection?: ContactSnapshotProjection
 ) => {
+	const contactProjection =
+		validateMacs === true &&
+		name === 'critical_unblock_low' &&
+		previousContactProjection instanceof ContactSnapshotProjection
+			? previousContactProjection.clone()
+			: undefined
 	const newState: LTHashState = {
 		...initial,
 		indexValueMap: { ...initial.indexValueMap }
@@ -502,6 +525,7 @@ export const decodePatches = async (
 			syncd.mutations?.push(...ref.mutations)
 		}
 
+		if (validateMacs) assertWasaAppStateVersion(version?.version)
 		const patchVersion = toNumber(version!.version)
 
 		newState.version = patchVersion
@@ -514,16 +538,22 @@ export const decodePatches = async (
 				name,
 				newState,
 				getAppStateSyncKey,
-				shouldMutate
-					? mutation => {
-							const index = mutation.syncAction.index?.toString()
-							mutationMap[index!] = mutation
+				mutation => {
+					contactProjection?.collect(mutation)
+					if (shouldMutate || isWasaRootMutation(mutation)) {
+						const index = mutation.syncAction.index?.toString()
+						if (mutationMap[index!] && (isWasaRootMutation(mutation) || isWasaRootMutation(mutationMap[index!]))) {
+							throw new Boom('AI_WASA_DUPLICATE_ROOT_INDEX')
 						}
-					: () => {},
+
+						mutationMap[index!] = mutation
+					}
+				},
 				validateMacs
 			)
 		} catch (err) {
 			if (isMissingKeyError(err)) throw err
+			if (validateMacs) throw new Boom('AI_APP_STATE_INVALID_PATCH')
 			logger?.warn({ name, version: patchVersion, error: (err as Error).message }, 'failed to decode patch, skipping')
 			continue
 		}
@@ -541,8 +571,7 @@ export const decodePatches = async (
 			const result = mutationKeys(keyEnc.keyData!)
 			const computedSnapshotMac = generateSnapshotMac(newState.hash, newState.version, name, result.snapshotMacKey)
 			if (Buffer.compare(snapshotMac!, computedSnapshotMac) !== 0) {
-				logger?.warn({ name, version: newState.version }, 'LTHash verification failed, skipping remaining patches')
-				break
+				throw new Boom('AI_APP_STATE_INVALID_PATCH_SNAPSHOT_MAC')
 			}
 		}
 
@@ -550,7 +579,7 @@ export const decodePatches = async (
 		syncd.mutations = []
 	}
 
-	return { state: newState, mutationMap }
+	return { state: newState, mutationMap, ...(contactProjection ? { contactProjection } : {}) }
 }
 
 export const chatModificationToAppPatch = (mod: ChatModification, jid: string) => {
@@ -827,6 +856,7 @@ export const processSyncAction = (
 	initialSyncOpts?: InitialAppStateSyncOptions,
 	logger?: ILogger
 ) => {
+	if (isWasaRootMutation(syncAction)) return // before trace/public event projection
 	const isInitialSync = !!initialSyncOpts
 	const accountSettings = initialSyncOpts?.accountSettings
 
