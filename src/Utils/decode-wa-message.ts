@@ -13,11 +13,36 @@ import {
 	isJidNewsletter,
 	isJidStatusBroadcast,
 	isLidUser,
-	isPnUser
+	isPnUser,
+	jidDecode,
+	jidEncode
 	//	transferDevice
 } from '../WABinary'
 import { unpadRandomMax16 } from './generics'
 import type { ILogger } from './logger'
+
+/**
+ * The other identity form WhatsApp tagged this stanza with (PN for a LID sender
+ * and the reverse), on the device we are decrypting for: the stanza names the
+ * pairing at user level, while Signal sessions are per device. Bots and hosted
+ * devices have no such alternate.
+ */
+export const getStanzaAlternateDecryptionJid = (stanza: BinaryNode, decryptionJid: string): string | undefined => {
+	if (isJidMetaAI(decryptionJid) || isHostedLidUser(decryptionJid) || isHostedPnUser(decryptionJid)) {
+		return undefined
+	}
+
+	const altUser = isLidUser(decryptionJid)
+		? stanza.attrs.participant_pn || stanza.attrs.sender_pn
+		: stanza.attrs.participant_lid || stanza.attrs.sender_lid
+	const primary = jidDecode(decryptionJid)
+	const alternate = altUser ? jidDecode(altUser) : undefined
+	if (!primary || !alternate?.user || (alternate.server !== 'lid' && alternate.server !== 's.whatsapp.net')) {
+		return undefined
+	}
+
+	return jidEncode(alternate.user, alternate.server, primary.device)
+}
 
 export const getDecryptionJid = async (sender: string, repository: SignalRepositoryWithLIDStore): Promise<string> => {
 	if (isJidMetaAI(sender) || isLidUser(sender) || isHostedLidUser(sender)) {
@@ -337,9 +362,7 @@ export const decryptMessageNode = (
 								break
 							case 'pkmsg':
 							case 'msg': {
-								const altUser = isLidUser(decryptionJid)
-									? stanza.attrs.participant_pn || stanza.attrs.sender_pn
-									: stanza.attrs.participant_lid || stanza.attrs.sender_lid
+								const altUser = getStanzaAlternateDecryptionJid(stanza, decryptionJid)
 								try {
 									msgBuffer = await repository.decryptMessage({
 										jid: decryptionJid,
