@@ -18,6 +18,8 @@
   "files": [
     "lib/**/*",
     "WAProto/**/*",
+    "!WAProto/generate-pinned.mjs",
+    "!WAProto/pinned-toolchain",
     "engine-requirements.js"
   ],
   "scripts": {
