@@ -20,7 +20,7 @@ import { unpadRandomMax16 } from './generics'
 import type { ILogger } from './logger'
 
 export const getDecryptionJid = async (sender: string, repository: SignalRepositoryWithLIDStore): Promise<string> => {
-	if (isLidUser(sender) || isHostedLidUser(sender)) {
+	if (isJidMetaAI(sender) || isLidUser(sender) || isHostedLidUser(sender)) {
 		return sender
 	}
 
@@ -163,7 +163,9 @@ export function decodeMessageNode(stanza: BinaryNode, meId: string, meLid: strin
 	const isMeLid = (jid: string) => areJidsSameUser(jid, meLid)
 
 	if (isPnUser(from) || isLidUser(from) || isHostedLidUser(from) || isHostedPnUser(from)) {
-		if (recipient && !isJidMetaAI(recipient)) {
+		// A stanza from someone else can name a bot as recipient (Meta AI trigger
+		// messages); our own devices' copies of what we sent a bot belong to the bot's chat.
+		if (recipient && (!isJidMetaAI(recipient) || isMe(from) || isMeLid(from))) {
 			if (!isMe(from) && !isMeLid(from)) {
 				throw new Boom('receipient present, but msg not from me', { data: stanza })
 			}
@@ -185,6 +187,11 @@ export function decodeMessageNode(stanza: BinaryNode, meId: string, meLid: strin
 		}
 
 		msgType = 'chat'
+		author = from
+	} else if (isJidMetaAI(from)) {
+		if (recipient) throw new Boom('AI_BOT_UNEXPECTED_RECIPIENT')
+		msgType = 'chat'
+		chatId = from
 		author = from
 	} else if (isJidGroup(from)) {
 		if (!participant) {
@@ -229,7 +236,7 @@ export function decodeMessageNode(stanza: BinaryNode, meId: string, meLid: strin
 
 	const key: WAMessageKey = {
 		remoteJid: chatId,
-		remoteJidAlt: !isJidGroup(chatId) ? addressingContext.senderAlt : undefined,
+		remoteJidAlt: !isJidGroup(chatId) && !isJidMetaAI(chatId) ? addressingContext.senderAlt : undefined,
 		remoteJidUsername: !isJidGroup(chatId)
 			? stanza.attrs.peer_recipient_username || stanza.attrs.recipient_username
 			: undefined,
@@ -261,6 +268,9 @@ export function decodeMessageNode(stanza: BinaryNode, meId: string, meLid: strin
 	}
 }
 
+/** Original device-sent-message destination, recorded before the DSM is unwrapped. */
+type DsmTransport = { deviceSentMessage: boolean; destinationJid: string | null }
+
 export const decryptMessageNode = (
 	stanza: BinaryNode,
 	meId: string,
@@ -269,7 +279,17 @@ export const decryptMessageNode = (
 	logger: ILogger
 ) => {
 	const { fullMessage, author, sender } = decodeMessageNode(stanza, meId, meLid)
+	// Private closure only: retain original DSM destination before unwrapping.
+	// Never attach transport provenance or raw controls to public WMI fields.
+	let historySyncTransport: DsmTransport | undefined
+	let ownSignalPdoTransport: DsmTransport | undefined
+	let aiMetadataTransportMessage: WAMessage | undefined
 	return {
+		/** Private transport provenance; not a WMI/public event property. */
+		getHistorySyncTransport: () => historySyncTransport,
+		getOwnSignalPdoTransport: () => ownSignalPdoTransport,
+		/** Private original metadata envelope before DSM unwrap; caller must authenticate transport. */
+		getAiMetadataTransportMessage: () => aiMetadataTransportMessage,
 		fullMessage,
 		category: stanza.attrs.category,
 		author,
@@ -339,7 +359,79 @@ export const decryptMessageNode = (
 						let msg: proto.IMessage = proto.Message.decode(
 							e2eType !== 'plaintext' ? unpadRandomMax16(msgBuffer) : msgBuffer
 						)
-						msg = msg.deviceSentMessage?.message || msg
+						// Attest only a direct control or one DSM with no mixed outer body.
+						const historyInner = msg.deviceSentMessage?.message || msg
+						const onlyFields = (value: any, allowed: string[]) =>
+							Object.keys(value).every(key => value[key] === null || value[key] === undefined || allowed.includes(key))
+						if (
+							historyInner.protocolMessage?.type === 5 &&
+							historyInner.protocolMessage.historySyncNotification &&
+							onlyFields(historyInner, ['protocolMessage', 'messageContextInfo']) &&
+							(!msg.deviceSentMessage || onlyFields(msg, ['deviceSentMessage', 'messageContextInfo']))
+						) {
+							historySyncTransport = {
+								deviceSentMessage: !!msg.deviceSentMessage,
+								destinationJid: msg.deviceSentMessage?.destinationJid ?? null
+							}
+						}
+
+						if (
+							historyInner.protocolMessage?.type === 17 &&
+							historyInner.protocolMessage.peerDataOperationRequestResponseMessage &&
+							onlyFields(historyInner.protocolMessage, ['type', 'peerDataOperationRequestResponseMessage']) &&
+							onlyFields(historyInner, ['protocolMessage', 'messageContextInfo']) &&
+							(!msg.deviceSentMessage || onlyFields(msg, ['deviceSentMessage', 'messageContextInfo']))
+						) {
+							ownSignalPdoTransport = {
+								deviceSentMessage: !!msg.deviceSentMessage,
+								destinationJid: msg.deviceSentMessage?.destinationJid ?? null
+							}
+						}
+
+						// Keep the original direct/single-DSM metadata scope in a private
+						// independent snapshot. The public decoder below unwraps DSM and
+						// cannot attest its destination afterwards. Never attach this to WMI.
+						if (
+							['msg', 'pkmsg'].includes(e2eType) &&
+							historyInner.protocolMessage?.type === 35 &&
+							historyInner.protocolMessage.aiMetadataOperation?.hatchMetadataSync &&
+							onlyFields(historyInner.protocolMessage, ['type', 'aiMetadataOperation']) &&
+							onlyFields(historyInner, ['protocolMessage', 'messageContextInfo']) &&
+							(!msg.deviceSentMessage ||
+								(onlyFields(msg, ['deviceSentMessage', 'messageContextInfo']) &&
+									onlyFields(msg.deviceSentMessage, ['destinationJid', 'message', 'phash'])))
+						) {
+							//eslint-disable-next-line max-depth
+							try {
+								aiMetadataTransportMessage = {
+									...fullMessage,
+									key: { ...fullMessage.key },
+									message: proto.Message.decode(proto.Message.encode(msg).finish())
+								}
+							} catch {
+								aiMetadataTransportMessage = undefined
+							}
+						}
+
+						// Keep outer DSM context available for scoped private ingestion before public projection.
+						if (msg.deviceSentMessage?.message) {
+							//eslint-disable-next-line max-depth
+							if (
+								(isJidMetaAI(fullMessage.key.remoteJid!) ||
+									msg.deviceSentMessage.message.rootSecretDistributeMessage) &&
+								msg.messageContextInfo?.messageSecret
+							) {
+								fullMessage.messageSecret = msg.messageContextInfo.messageSecret
+							}
+
+							const outerContext = msg.messageContextInfo
+							msg = msg.deviceSentMessage.message
+							//eslint-disable-next-line max-depth
+							if ((isJidMetaAI(fullMessage.key.remoteJid!) || msg.rootSecretDistributeMessage) && outerContext) {
+								msg.messageContextInfo = { ...outerContext, ...msg.messageContextInfo }
+							}
+						}
+
 						if (msg.senderKeyDistributionMessage) {
 							//eslint-disable-next-line max-depth
 							try {
