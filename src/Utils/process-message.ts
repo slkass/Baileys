@@ -46,6 +46,7 @@ type ProcessMessageContext = {
 	options: RequestInit
 	signalRepository: SignalRepositoryWithLIDStore
 	getMessage: SocketConfig['getMessage']
+	whatsappAi?: SocketConfig['whatsappAi']
 }
 
 const REAL_MSG_STUB_TYPES = new Set([
@@ -168,7 +169,44 @@ export const cleanMessage = (message: WAMessage, meId: string, meLid: string) =>
 }
 
 // TODO: target:audit AUDIT THIS FUNCTION AGAIN
+// Private AI account/persona metadata is never a chat activity, even inside
+// a wrapper/quote with a visible body. Bytes remain opaque; transport ACKs are
+// handled by the receive socket, outside this state-projection function.
+export const hasOpaqueAiMetadataControl = (input: unknown): boolean => {
+	let nodes = 0
+	const active = new Set<object>()
+	const done = new Set<object>()
+	const visit = (value: any, depth: number): boolean => {
+		if (!value || typeof value !== 'object' || value instanceof Uint8Array) return false
+		if (++nodes > 50000 || depth > 64 || active.has(value)) return true
+		if (done.has(value)) return false
+		active.add(value)
+		const type = value.protocolMessage?.type
+		if (type === 35 || type === '35' || type === 'AI_METADATA_OPERATION') return true
+		for (const key of Object.keys(value)) {
+			if (
+				(key === 'aiMetadataOperation' || key === 'hatchMetadataSync' || key === 'bizAiMetadataSync') &&
+				value[key] !== null &&
+				value[key] !== undefined
+			)
+				return true
+			if (visit(value[key], depth + 1)) return true
+		}
+
+		active.delete(value)
+		done.add(value)
+		return false
+	}
+
+	try {
+		return visit(input, 0)
+	} catch {
+		return true
+	}
+}
+
 export const isRealMessage = (message: WAMessage) => {
+	if (hasOpaqueAiMetadataControl(message)) return false
 	const normalizedContent = normalizeMessageContent(message.message)
 	const hasSomeContent = !!getContentType(normalizedContent)
 	return (
@@ -290,6 +328,48 @@ export function decryptEventResponse(
 	}
 }
 
+/** Private integration classifier. Never attach decoded controls to public WMI.
+ * Bounds apply to all placeholder results when the AI integration is enabled:
+ * malformed/oversized ordinary PDOs are rejected too, rather than hiding an AI
+ * result outside a bounded scan. No adapter means legacy behavior is unchanged. */
+export const readNativeBotPdoMessages = (
+	content: proto.IMessage | undefined | null
+): Array<{
+	result: proto.Message.PeerDataOperationRequestResponseMessage.IPeerDataOperationResult
+	inner: proto.WebMessageInfo
+}> => {
+	const protocol = normalizeMessageContent(content)?.protocolMessage
+	if (protocol?.type !== 17 || !protocol.peerDataOperationRequestResponseMessage) return []
+	const results = protocol.peerDataOperationRequestResponseMessage.peerDataOperationResult || []
+	if (!Array.isArray(results) || results.length > 8) throw new Error('AI_PDO_INVALID_BATCH')
+	let total = 0
+	const aiMessages = []
+	for (const result of results) {
+		const placeholder = result?.placeholderMessageResendResponse
+		if (!placeholder) continue
+		const bytes = placeholder.webMessageInfoBytes
+		if (
+			!(bytes instanceof Uint8Array) ||
+			!bytes.byteLength ||
+			bytes.byteLength > 128 * 1024 ||
+			(total += bytes.byteLength) > 1024 * 1024
+		) {
+			throw new Error('AI_PDO_INVALID_BATCH')
+		}
+
+		let inner
+		try {
+			inner = proto.WebMessageInfo.decode(bytes)
+		} catch {
+			throw new Error('AI_PDO_INVALID_BATCH')
+		}
+
+		if (/^\d+@bot$/.test(inner.key?.remoteJid || '')) aiMessages.push({ result, inner })
+	}
+
+	return aiMessages
+}
+
 const processMessage = async (
 	message: WAMessage,
 	{
@@ -301,9 +381,11 @@ const processMessage = async (
 		keyStore,
 		logger,
 		options,
+		whatsappAi,
 		getMessage
 	}: ProcessMessageContext
 ) => {
+	if (hasOpaqueAiMetadataControl(message)) return
 	const meId = creds.me!.id
 	const { accountSettings } = creds
 
@@ -386,16 +468,6 @@ const processMessage = async (
 				)
 
 				if (process) {
-					// TODO: investigate
-					if (histNotification.syncType !== proto.HistorySync.HistorySyncType.ON_DEMAND) {
-						ev.emit('creds.update', {
-							processedHistoryMessages: [
-								...(creds.processedHistoryMessages || []),
-								{ key: message.key, messageTimestamp: message.messageTimestamp }
-							]
-						})
-					}
-
 					const data = await downloadAndProcessHistorySyncNotification(histNotification, options, logger)
 
 					if (data.lidPnMappings?.length) {
@@ -405,7 +477,24 @@ const processMessage = async (
 							.catch(err => logger?.warn({ err }, 'failed to store LID-PN mappings from history sync'))
 					}
 
+					// History secrets are private and must be durable before history is projected publicly.
+					for (const historyMessage of data.messages || []) {
+						await whatsappAi?.ingestMessage?.(historyMessage, {
+							senderJid: historyMessage.key?.fromMe ? creds.me?.id : undefined
+						})
+					}
+
 					await storeTcTokensFromHistorySync(data.chats, signalRepository, keyStore, logger)
+
+					// TODO: investigate
+					if (histNotification.syncType !== proto.HistorySync.HistorySyncType.ON_DEMAND) {
+						ev.emit('creds.update', {
+							processedHistoryMessages: [
+								...(creds.processedHistoryMessages || []),
+								{ key: message.key, messageTimestamp: message.messageTimestamp }
+							]
+						})
+					}
 
 					ev.emit('messaging-history.set', {
 						...data,
@@ -462,6 +551,91 @@ const processMessage = async (
 				if (response) {
 					// TODO: IMPLEMENT HISTORY SYNC ETC (sticker uploads etc.).
 					const peerDataOperationResult = response.peerDataOperationResult || []
+					const preparedAi = new Map<
+						proto.Message.PeerDataOperationRequestResponseMessage.IPeerDataOperationResult,
+						{ inner: any; cached: any }
+					>()
+					const pdoOwnPn = creds.me?.id
+					const pdoOwnLid = creds.me?.lid || ''
+					const assertPdoCurrent = () => {
+						whatsappAi?.assertCurrent?.()
+						if (creds.me?.id !== pdoOwnPn || (creds.me?.lid || '') !== pdoOwnLid) throw new Error('AI_PDO_SCOPE_STALE')
+					}
+
+					const pdoDirection = (value: unknown) =>
+						value === null || value === undefined ? false : typeof value === 'boolean' ? value : null
+					const pdoAuthor = (value: unknown, key: any) => {
+						const direction = pdoDirection(key.fromMe)
+						if (direction === null) return null
+						if (value === null || value === undefined || value === '') return direction ? 'own' : key.remoteJid
+						if (!direction) return value === key.remoteJid ? value : null
+						if (
+							typeof value !== 'string' ||
+							!/^[1-9]\d{0,31}(?::(?:0|[1-9]\d{0,4}))?@(s\.whatsapp\.net|lid)$/.test(value)
+						)
+							return null
+						const bare = jidNormalizedUser(value)
+						return bare === jidNormalizedUser(pdoOwnPn) || (pdoOwnLid && bare === jidNormalizedUser(pdoOwnLid))
+							? 'own'
+							: null
+					}
+
+					if (whatsappAi?.ingestMessage) {
+						const aiEntries = readNativeBotPdoMessages(message.message)
+						//eslint-disable-next-line max-depth
+						for (const { result, inner: decodedInner } of aiEntries) {
+							// This proto reader returns null for an omitted optional bool.
+							// In an authenticated native-bot PDO only, normalize absence
+							// to received on a private copy, never mutate encoded input.
+							const inner: any =
+								decodedInner.key && (decodedInner.key.fromMe === null || decodedInner.key.fromMe === undefined)
+									? { ...decodedInner, key: { ...decodedInner.key, fromMe: false } }
+									: decodedInner
+							const cached: any = inner.key?.id ? await placeholderResendCache?.get(inner.key.id) : undefined
+							assertPdoCurrent()
+							//eslint-disable-next-line max-depth
+							if (cached && typeof cached === 'object') {
+								const key = inner.key
+								const other = cached.key
+								const author = key && pdoAuthor(key.participant, key)
+								//eslint-disable-next-line max-depth
+								if (
+									!key?.id ||
+									!other ||
+									key.id !== other.id ||
+									key.remoteJid !== other.remoteJid ||
+									pdoDirection(key.fromMe) === null ||
+									pdoDirection(key.fromMe) !== pdoDirection(other.fromMe) ||
+									author === null ||
+									author === undefined ||
+									pdoAuthor(other.participant, other) !== author ||
+									(inner.participant !== null &&
+										inner.participant !== undefined &&
+										pdoAuthor(inner.participant, key) !== author) ||
+									(cached.participant !== null &&
+										cached.participant !== undefined &&
+										pdoAuthor(cached.participant, other) !== author) ||
+									(key.participantAlt !== null &&
+										key.participantAlt !== undefined &&
+										pdoAuthor(key.participantAlt, key) !== author) ||
+									(other.remoteJidAlt !== null &&
+										other.remoteJidAlt !== undefined &&
+										other.remoteJidAlt !== key.remoteJid) ||
+									(other.participantAlt !== null &&
+										other.participantAlt !== undefined &&
+										pdoAuthor(other.participantAlt, other) !== author)
+								) {
+									throw new Error('AI_PDO_CACHE_SCOPE_MISMATCH')
+								}
+							}
+
+							preparedAi.set(result, { inner, cached })
+						}
+
+						//eslint-disable-next-line max-depth
+						if (preparedAi.size) assertPdoCurrent()
+					}
+
 					for (const result of peerDataOperationResult) {
 						const retryResponse = result?.placeholderMessageResendResponse
 						//eslint-disable-next-line max-depth
@@ -471,13 +645,18 @@ const processMessage = async (
 
 						//eslint-disable-next-line max-depth
 						try {
-							const webMessageInfo = proto.WebMessageInfo.decode(retryResponse.webMessageInfoBytes)
+							const prepared = preparedAi.get(result)
+							const webMessageInfo = prepared?.inner ?? proto.WebMessageInfo.decode(retryResponse.webMessageInfoBytes)
 							const msgId = webMessageInfo.key?.id
 							// Retrieve cached original message data (preserves LID details,
 							// timestamps, etc. that the phone may omit in its PDO response)
-							const cachedData = msgId ? await placeholderResendCache?.get<Partial<WAMessage> | true>(msgId) : undefined
+							const cachedData = prepared
+								? prepared.cached
+								: msgId
+									? await placeholderResendCache?.get<Partial<WAMessage> | true>(msgId)
+									: undefined
 							//eslint-disable-next-line max-depth
-							if (msgId) {
+							if (msgId && !prepared) {
 								await placeholderResendCache?.del(msgId)
 							}
 
@@ -485,25 +664,33 @@ const processMessage = async (
 							//eslint-disable-next-line max-depth
 							if (cachedData && typeof cachedData === 'object') {
 								// Apply decoded message content onto cached metadata (preserves LID etc.)
-								cachedData.message = webMessageInfo.message
+								const cachedMessage = prepared
+									? { ...cachedData, key: { ...cachedData.key, fromMe: pdoDirection(cachedData.key.fromMe) } }
+									: cachedData
+								cachedMessage.message = webMessageInfo.message
 								//eslint-disable-next-line max-depth
 								if (webMessageInfo.messageTimestamp) {
-									cachedData.messageTimestamp = webMessageInfo.messageTimestamp
+									cachedMessage.messageTimestamp = webMessageInfo.messageTimestamp
 								}
 
-								finalMsg = cachedData as WAMessage
+								finalMsg = cachedMessage as WAMessage
 							} else {
 								finalMsg = webMessageInfo as WAMessage
 							}
 
 							logger?.debug({ msgId, requestId: response.stanzaId }, 'received placeholder resend')
-
+							//eslint-disable-next-line max-depth
+							if (prepared) assertPdoCurrent()
 							ev.emit('messages.upsert', {
 								messages: [finalMsg],
 								type: 'notify',
 								requestId: response.stanzaId!
 							})
+							//eslint-disable-next-line max-depth
+							if (msgId && prepared) await placeholderResendCache?.del(msgId)
 						} catch (err) {
+							//eslint-disable-next-line max-depth
+							if (preparedAi.has(result)) throw new Error('AI_PDO_PROCESS_FAILED')
 							logger?.warn({ err, stanzaId: response.stanzaId }, 'failed to decode placeholder resend response')
 						}
 					}
