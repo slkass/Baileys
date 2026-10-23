@@ -1,5 +1,6 @@
 import NodeCache from '@cacheable/node-cache'
 import { Boom } from '@hapi/boom'
+import { randomBytes } from 'node:crypto'
 import { proto } from '../../WAProto/index.js'
 import { DEFAULT_CACHE_TTLS, WA_DEFAULT_EPHEMERAL } from '../Defaults'
 import type {
@@ -46,6 +47,7 @@ import {
 	shouldSendNewTcToken,
 	storeTcTokensFromIqResult
 } from '../Utils/tc-token-utils'
+import { prepareWasaMessage } from '../Utils/whatsapp-ai-messages.js'
 import {
 	areJidsSameUser,
 	type BinaryNode,
@@ -184,7 +186,7 @@ export const makeMessagesSocket = (config: SocketConfig) => {
 			node.attrs.t = unixTimestampSeconds().toString()
 		}
 
-		if (type === 'sender' && (isPnUser(jid) || isLidUser(jid))) {
+		if (type === 'sender' && (isPnUser(jid) || isLidUser(jid) || isJidMetaAI(jid))) {
 			node.attrs.recipient = jid
 			node.attrs.to = participant!
 		} else {
@@ -256,6 +258,12 @@ export const makeMessagesSocket = (config: SocketConfig) => {
 				const decoded = jidDecode(jid)
 				const user = decoded?.user
 				const device = decoded?.device
+				if (isJidMetaAI(jid)) {
+					if (!/^\d+@bot$/.test(jid)) throw new Boom('AI_BOT_INVALID_JID')
+					deviceResults.push({ user: user!, device: 0, jid })
+					return null
+				}
+
 				const isExplicitDevice = typeof device === 'number' && device >= 0
 
 				if (isExplicitDevice && user) {
@@ -463,6 +471,7 @@ export const makeMessagesSocket = (config: SocketConfig) => {
 		if (jidsRequiringFetch.length) {
 			// LID if mapped, otherwise original
 			const wireJids = [
+				...jidsRequiringFetch.filter(jid => isJidMetaAI(jid)),
 				...jidsRequiringFetch.filter(jid => !!isLidUser(jid) || !!isHostedLidUser(jid)),
 				...(
 					(await signalRepository.lidMapping.getLIDsForPNs(
@@ -564,7 +573,8 @@ export const makeMessagesSocket = (config: SocketConfig) => {
 						const { user: ownPnUser } = jidDecode(meId)!
 						const ownLidUser = meLidUser
 
-						const isOwnUser = targetUser === ownPnUser || (ownLidUser && targetUser === ownLidUser)
+						const isOwnUser =
+							!isJidMetaAI(jid) && (targetUser === ownPnUser || (ownLidUser && targetUser === ownLidUser))
 						const isExactSenderDevice = jid === meId || (meLid && jid === meLid)
 
 						if (isOwnUser && !isExactSenderDevice) {
@@ -639,8 +649,43 @@ export const makeMessagesSocket = (config: SocketConfig) => {
 		const isNewsletter = server === 'newsletter'
 		const isGroupOrStatus = isGroup || isStatus
 		const finalJid = jid
+		if (isJidMetaAI(jid)) {
+			if (
+				typeof config.whatsappAi?.putMessageSecret !== 'function' ||
+				typeof config.whatsappAi?.getMessageSecret !== 'function'
+			) {
+				throw new Boom('AI_BOT_PROTOCOL_NOT_CONFIGURED')
+			}
+
+			if (!/^\d+@bot$/.test(jid)) throw new Boom('AI_BOT_INVALID_JID')
+			const context = (message.messageContextInfo ||= {})
+			if (isRetryResend && !context.messageSecret) throw new Boom('AI_BOT_RETRY_SECRET_MISSING')
+			context.messageSecret ||= randomBytes(32)
+			if (!(context.messageSecret instanceof Uint8Array) || context.messageSecret.length !== 32) {
+				throw new Boom('AI_BOT_INVALID_MESSAGE_SECRET')
+			}
+
+			const defaultPersona =
+				jid === '867051314767696@bot'
+					? '867051314767696$760019659443059'
+					: jid === '1807055946647697@bot'
+						? '1807055946647697$1'
+						: undefined
+			context.botMetadata ||= {}
+			context.botMetadata.personaId ||= defaultPersona
+			if (!context.botMetadata.personaId) throw new Boom('AI_BOT_PERSONA_REQUIRED')
+		}
 
 		msgId = msgId || generateMessageIDV2(meId)
+		if (isJidMetaAI(jid)) {
+			await config.whatsappAi!.putMessageSecret({
+				chatJid: jid,
+				senderJid: jidNormalizedUser(meLid || meId),
+				messageId: msgId,
+				secret: message.messageContextInfo!.messageSecret!
+			})
+		}
+
 		useUserDevicesCache = useUserDevicesCache !== false
 		useCachedGroupMetadata = useCachedGroupMetadata !== false && !isStatus
 
@@ -658,6 +703,21 @@ export const makeMessagesSocket = (config: SocketConfig) => {
 			messageContextInfo: message.messageContextInfo
 		}
 
+		// Only the actual Muse recipient gets the WASA envelope. DSM copies retain the semantic message.
+		if (
+			isJidMetaAI(jid) &&
+			participant &&
+			participant.jid !== jid &&
+			!(isPnUser(participant.jid) && areJidsSameUser(participant.jid, meId)) &&
+			!(isLidUser(participant.jid) && meLid && areJidsSameUser(participant.jid, meLid))
+		) {
+			throw new Boom('AI_BOT_INVALID_RETRY_RECIPIENT')
+		}
+
+		const botMessage =
+			jid === '1807055946647697@bot' && (!participant || participant.jid === jid)
+				? await prepareWasaMessage(message, { botJid: jid, messageId: msgId, ownLid: meLid! }, config.whatsappAi!)
+				: message
 		const extraAttrs: BinaryNodeAttributes = {}
 
 		if (participant) {
@@ -812,7 +872,7 @@ export const makeMessagesSocket = (config: SocketConfig) => {
 				})
 
 				await authState.keys.set({ 'sender-key-memory': { [jid]: senderKeyMap } })
-			} else {
+			} else if (!(isRetryResend && isJidMetaAI(destinationJid))) {
 				// ADDRESSING CONSISTENCY: Match own identity to conversation context
 				// TODO: investigate if this is true
 				let ownId = meId
@@ -832,7 +892,7 @@ export const makeMessagesSocket = (config: SocketConfig) => {
 				}
 
 				if (!isRetryResend) {
-					const targetUserServer = isLid ? 'lid' : 's.whatsapp.net'
+					const targetUserServer = isJidMetaAI(jid) ? 'bot' : isLid ? 'lid' : 's.whatsapp.net'
 					devices.push({
 						user,
 						device: 0,
@@ -888,7 +948,7 @@ export const makeMessagesSocket = (config: SocketConfig) => {
 					}
 
 					// Check if this is our device (could match either PN or LID user)
-					const isMe = user === mePnUser || user === meLidUser
+					const isMe = !isJidMetaAI(jid) && (user === mePnUser || user === meLidUser)
 
 					if (isMe) {
 						meRecipients.push(jid)
@@ -907,8 +967,16 @@ export const makeMessagesSocket = (config: SocketConfig) => {
 				] = await Promise.all([
 					// For own devices: use DSM if available (1:1 chats only)
 					createParticipantNodes(meRecipients, meMsg || message, extraAttrs),
-					createParticipantNodes(otherRecipients, message, extraAttrs, meMsg)
+					createParticipantNodes(otherRecipients, botMessage, extraAttrs, meMsg)
 				])
+				if (
+					!isRetryResend &&
+					isJidMetaAI(destinationJid) &&
+					!otherNodes.some(node => node.attrs.jid === destinationJid)
+				) {
+					throw new Boom('AI_BOT_RECIPIENT_MISSING')
+				}
+
 				participants.push(...meNodes)
 				participants.push(...otherNodes)
 
@@ -921,9 +989,10 @@ export const makeMessagesSocket = (config: SocketConfig) => {
 
 			if (isRetryResend) {
 				const isParticipantLid = isLidUser(participant!.jid)
-				const isMe = areJidsSameUser(participant!.jid, isParticipantLid ? meLid : meId)
-
-				let messageToSend = message
+				const isMe =
+					!isJidMetaAI(participant!.jid) && areJidsSameUser(participant!.jid, isParticipantLid ? meLid : meId)
+				if (isJidMetaAI(destinationJid)) await assertSessions([participant!.jid])
+				let messageToSend = isJidMetaAI(destinationJid) && !isMe ? botMessage : message
 				if (isGroupOrStatus) {
 					let groupSenderIdentity: string | undefined
 					if (meLid && (await signalRepository.hasSenderKey({ group: destinationJid, meId: meLid }))) {
@@ -956,7 +1025,8 @@ export const makeMessagesSocket = (config: SocketConfig) => {
 							deviceSentMessage: {
 								destinationJid,
 								message: messageToSend
-							}
+							},
+							messageContextInfo: messageToSend.messageContextInfo
 						})
 					: encodeWAMessage(messageToSend)
 
@@ -1010,7 +1080,10 @@ export const makeMessagesSocket = (config: SocketConfig) => {
 				if (isJidGroup(destinationJid)) {
 					stanza.attrs.to = destinationJid
 					stanza.attrs.participant = participant.jid
-				} else if (areJidsSameUser(participant.jid, meId)) {
+				} else if (
+					!isJidMetaAI(participant.jid) &&
+					(areJidsSameUser(participant.jid, meId) || (meLid && areJidsSameUser(participant.jid, meLid)))
+				) {
 					stanza.attrs.to = participant.jid
 					stanza.attrs.recipient = destinationJid
 				} else {
@@ -1093,7 +1166,7 @@ export const makeMessagesSocket = (config: SocketConfig) => {
 			}
 
 			logger.debug({ msgId }, `sending message to ${participants.length} devices`)
-
+			if (isJidMetaAI(destinationJid)) config.whatsappAi?.assertCurrent?.()
 			await sendNode(stanza)
 
 			// Fire-and-forget: issue our token to the contact AFTER message send.
