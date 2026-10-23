@@ -417,7 +417,8 @@ const jidToSignalProtocolAddress = (jid: string): libsignal.ProtocolAddress => {
 		)
 	}
 
-	const signalUser = domainType !== WAJIDDomains.WHATSAPP ? `${user}_${domainType}` : user
+	const signalUser =
+		server === 'bot' ? `${user}_bot` : domainType !== WAJIDDomains.WHATSAPP ? `${user}_${domainType}` : user
 	const finalDevice = device || 0
 
 	if (device === 99 && decoded.server !== 'hosted' && decoded.server !== 'hosted.lid') {
@@ -443,6 +444,9 @@ function signalStorage(
 	const resolveLIDSignalAddress = async (id: string): Promise<string> => {
 		if (id.includes('.')) {
 			const [deviceId, device] = id.split('.')
+			// Application-local Signal storage namespace, not a WhatsApp wire domain.
+			// Legacy numeric bot sessions are ambiguous: fetch a fresh bot session, never migrate PN keys.
+			if (/^\d+_bot$/.test(deviceId!)) return id
 			const [user, domainType_] = deviceId!.split('_')
 			const domainType = parseInt(domainType_ || '0')
 
